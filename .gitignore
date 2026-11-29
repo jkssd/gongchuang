@@ -1,0 +1,19 @@
+# Keil MDK 构建产物（81MB，不入库）
+MDK-ARM/gcs/
+MDK-ARM/DebugConfig/
+MDK-ARM/*.log
+MDK-ARM/*.lst
+MDK-ARM/*.uvguix.*
+
+# 编译中间文件
+*.o
+*.d
+*.crf
+*.lnp
+*.dep
+*.axf
+*.hex
+*.map
+*.htm
+*.iex
+*.bak

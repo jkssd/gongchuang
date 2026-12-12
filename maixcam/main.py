@@ -1,0 +1,1363 @@
+# -*- coding: utf-8 -*-
+"""
+MaixCAM2：USB 摄像头(HOST) + YOLO11 识别 + WiFi 无线图传
+
+功能：
+  1. USB 口切 HOST，读取外接 USB 摄像头（标准 UVC）
+  2. YOLO11 推理 + 画框标记（类别 分数 中心坐标）
+  3. 本地屏幕显示 + WiFi MJPEG 图传
+     - http://<设备IP>:8000/stream  带识别框的实时画面
+
+模型：/root/models/gongchuang_v4/model.mud（16类，含 dblue/lblue/purple）
+      三尺度 4D 输出，输入 320x256。
+"""
+import os
+import time as pytime
+
+import cv2
+import numpy as np
+from maix import app, image, display, nn, key, http
+
+# ==================== 纯采集模式 ====================
+# 设备上存在此文件时不加载YOLO、不跑扫码，只推纯原图（无识别框），
+# 专门用于数据集采集。删掉该文件即恢复正常识别模式。
+CAPTURE_FLAG = "/root/capture_raw_mode"
+
+
+# ==================== 模型参数 ====================
+MODEL_PATH = None
+MODEL_CANDIDATES = (
+    # 新训练模型（15类，640输入，优先使用）
+    "/root/models/gongchuang_v4/model.mud",
+    "/root/models/gongchuang_new_v3.0/model.mud",
+    # 原始模型（备用）
+    "/root/models/model_9181.mud",
+    "/root/model_9181.mud",
+)
+# 检测阈值：降低以捕捉低置信度目标
+YOLO_CONF = 0.15          # 模型推理阶段的原始阈值
+YOLO_IOU = 0.45
+YOLO_DUAL_BUFF = False
+MATERIAL_MIN_SCORE = 0.40  # 物料二次过滤阈值
+RING_MIN_SCORE = 0.25
+
+# 类别映射（与模型 labels 顺序严格对应，见 ALL_LABELS）
+# 注意：这不是按索引查表，只是颜色名集合，供阈值分类用
+COLOR_LABELS = {
+    3: "red", 4: "yellow", 5: "dblue",
+    6: "green", 7: "black", 8: "lblue",
+}
+RING_LABELS = ("circle1", "circle2", "circle3")
+ALL_LABELS = (
+    "circle1", "circle2", "circle3", "red", "yellow", "dblue", "green",
+    "black", "lblue", "cirred", "ciryel", "cirdbl", "cirgre", "cirbla",
+    "cirlbl", "purple",
+)
+BOX_BGR = {
+    "red": (0, 0, 255), "yellow": (0, 255, 255), "dblue": (180, 40, 0),
+    "green": (0, 220, 0), "black": (0, 0, 0), "lblue": (255, 230, 0),
+    "circle1": (255, 220, 0), "circle2": (255, 0, 255), "circle3": (0, 160, 255),
+    "cirred": (0, 0, 200), "ciryel": (0, 200, 200), "cirdbl": (120, 30, 0),
+    "cirgre": (0, 180, 0), "cirbla": (100, 100, 100), "cirlbl": (200, 200, 0),
+    "purple": (200, 0, 200),
+}
+MATERIAL_LABELS = set(COLOR_LABELS.values())
+KNOWN_LABELS = set(ALL_LABELS)
+
+USB_ROLE_PATH = "/sys/class/usb_role/8000000.dwc3-role-switch/role"
+USB_DEVICE_PATH = None
+CAMERA_WIDTH = 640
+CAMERA_HEIGHT = 480
+CAMERA_FPS = 30
+STREAM_EVERY = 2
+
+# 全局：扫码请求标志（按键触发）
+# 规则：短按(<1.2s)触发扫码；长按(>=1.2s)退出程序
+_QR_REQUEST = {"flag": False, "press_ms": 0}
+
+
+def on_exit_key(key_id, state):
+    if key_id in (key.Keys.KEY_NONE, key.Keys.KEY_POWER):
+        return
+    # 兼容不同固件的按键状态枚举（PRESSED / RELEASED）
+    pressed = getattr(key.State, "KEY_PRESSED", None)
+    released = getattr(key.State, "KEY_RELEASED", None)
+    if state == pressed:
+        _QR_REQUEST["press_ms"] = pytime.monotonic() * 1000
+    elif released is not None and state == released:
+        t0 = _QR_REQUEST.get("press_ms", 0)
+        if t0:
+            held = pytime.monotonic() * 1000 - t0
+            _QR_REQUEST["press_ms"] = 0
+            if held >= 1200:
+                print("      长按退出")
+                app.set_exit_flag(True)      # 长按 = 退出
+            else:
+                _QR_REQUEST["flag"] = True   # 短按 = 扫码
+
+
+def find_model_path():
+    if MODEL_PATH and os.path.isfile(MODEL_PATH):
+        return MODEL_PATH
+    for p in MODEL_CANDIDATES:
+        if p and os.path.isfile(p):
+            return p
+    found = []
+    for root, dirs, files in os.walk("/root"):
+        depth = root.count(os.sep) - "/root".count(os.sep)
+        if depth > 2:
+            dirs[:] = []
+            continue
+        for f in files:
+            if f.lower().endswith(".mud"):
+                found.append(os.path.join(root, f))
+    if found:
+        found.sort(key=lambda p: (0 if any(k in p.lower() for k in
+                                            ("gongchuang", "v3", "new")) else 1, p))
+        return found[0]
+    raise FileNotFoundError("找不到 .mud 部署模型，请先用 MaixHub 转换 best.onnx")
+
+
+def load_detector():
+    path = find_model_path()
+    print("      使用模型:", path)
+    detector = nn.YOLO11(model=path, dual_buff=YOLO_DUAL_BUFF)
+    labels = list(detector.labels)
+    core = MATERIAL_LABELS | set(RING_LABELS)
+    missing = core.difference(labels)
+    if missing:
+        raise RuntimeError("模型缺少核心类别: " + ", ".join(sorted(missing)))
+    print("      模型类别数:", len(labels), labels)
+    print("      input:", detector.input_width(), "x", detector.input_height())
+
+    # 预热：nn.YOLO11 首次 detect() 会返回空结果，必须先跑几次丢弃。
+    try:
+        mw, mh = detector.input_width(), detector.input_height()
+        warm_rgb = cv2.cvtColor(
+            cv2.resize(np.zeros((mh, mw, 3), dtype=np.uint8), (mw, mh)),
+            cv2.COLOR_BGR2RGB)
+        warm_img = image.cv2image(warm_rgb, bgr=False)
+        for _ in range(3):
+            detector.detect(warm_img, conf_th=0.25, iou_th=YOLO_IOU)
+        print("      模型预热完成")
+    except Exception as exc:
+        print("      预热跳过:", exc)
+    return detector, labels
+
+
+def yolo_detections(detector, labels, frame):
+    fh, fw = frame.shape[:2]
+    mw, mh = detector.input_width(), detector.input_height()
+    work = frame if (fw, fh) == (mw, mh) else cv2.resize(frame, (mw, mh))
+    rgb = cv2.cvtColor(work, cv2.COLOR_BGR2RGB)
+    model_img = image.cv2image(rgb, bgr=False)
+    objects = detector.detect(model_img, conf_th=YOLO_CONF, iou_th=YOLO_IOU)
+    sx, sy = fw / float(mw), fh / float(mh)
+    result = []
+    for obj in objects:
+        class_id = int(obj.class_id)
+        if not 0 <= class_id < len(labels):
+            continue
+        label = labels[class_id]
+        if label not in KNOWN_LABELS:
+            continue
+        score = float(obj.score)
+        threshold = MATERIAL_MIN_SCORE if label in MATERIAL_LABELS else RING_MIN_SCORE
+        if score < threshold:
+            continue
+        x0 = max(0, min(fw - 1, int(round(obj.x * sx))))
+        y0 = max(0, min(fh - 1, int(round(obj.y * sy))))
+        x1 = max(x0 + 1, min(fw, int(round((obj.x + obj.w) * sx))))
+        y1 = max(y0 + 1, min(fh, int(round((obj.y + obj.h) * sy))))
+        result.append({
+            "label": label, "score": score,
+            "x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0,
+            "cx": (x0 + x1) // 2, "cy": (y0 + y1) // 2,
+        })
+    return result
+
+
+def draw_detection(show, det, selected=False):
+    """按原工程逻辑画识别框、中心十字和标签（黑色物体额外白边）。"""
+    label = det["label"]
+    color = BOX_BGR.get(label, (0, 255, 255))
+    x, y, w, h = det["x"], det["y"], det["w"], det["h"]
+    if label == "black":
+        cv2.rectangle(show, (x, y), (x + w, y + h), (255, 255, 255), 5)
+        cv2.drawMarker(show, (det["cx"], det["cy"]), (255, 255, 255),
+                       cv2.MARKER_CROSS, 20, 4)
+    cv2.rectangle(show, (x, y), (x + w, y + h), color, 3 if selected else 2)
+    cv2.drawMarker(show, (det["cx"], det["cy"]), color, cv2.MARKER_CROSS, 16, 2)
+    if label == "black":
+        cv2.circle(show, (det["cx"], det["cy"]), 3, (255, 255, 255), -1)
+    text = "{} {:.2f} ({},{})".format(label, det["score"], det["cx"], det["cy"])
+    pos = (x, max(18, y - 6))
+    cv2.putText(show, text, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.50,
+                (0, 0, 0) if label != "black" else (255, 255, 255), 4)
+    cv2.putText(show, text, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.50, color, 2)
+
+
+def switch_usb_to_host():
+    if not os.path.exists(USB_ROLE_PATH):
+        return
+    try:
+        with open(USB_ROLE_PATH, "w") as f:
+            f.write("host")
+    except Exception:
+        pass
+
+
+# ==================== 二维码扫码（板载摄像头）====================
+# 分辨率策略：从低到高。640x480 识别最快（约4倍于1280x720），
+# 二维码在画面中足够大时低分辨率完全够用；反光问题用二值化+手动曝光解决。
+QR_RESOLUTIONS = [(640, 480), (1280, 720)]
+QR_WARMUP_FRAMES = 8       # 打开板载相机后丢弃的预热帧：自动曝光未稳定时前几帧读不出码
+# ★ 扫码超时（秒）必须与 STM32 的扫码等待窗口一致（base_task.c 里 30000ms）。
+#   两边不一致时：STM32 先超时离开扫码点，MaixCAM 仍在扫描并持续下发移动指令，
+#   车就会在后续每个任务点都缓慢移动。
+QR_SCAN_TIMEOUT_S = 28      # 略小于 STM32 的 30 秒，确保 MaixCAM 先退出
+REPLY_QR = 0x09            # 二维码回传类型
+QR_EXPOSURE_US = 3000      # 手动曝光(微秒)，降低曝光压制反光高光（0=自动）
+QR_BINARY_ENABLE = True    # 二值化：把反光灰阶压成纯黑白，提升对比度
+QR_RESEND_MS = 500         # 同一结果重发间隔
+
+# ===== 多曝光兜底（方案B）=====
+# 塑封膜镜面反光会覆盖二维码。用多个曝光值各拍一帧，
+# 短曝光压掉高光、长曝光提亮暗部，任一帧能识别即成功。
+MULTI_EXPOSURE_ENABLE = True
+MULTI_EXPOSURES = [1200, 3000, 8000]   # 短/中/长（微秒）
+_qr_cam = None             # 扫码相机引用（供多曝光切换）
+
+# 自动补光：MaixCAM2 板载 LED（PWM/B25）。
+# 画面暗→补光；画面过亮(反光)→关灯。闭环每 0.3 秒调一次。
+AUTO_LIGHT = True
+LIGHT_DUTY_MIN = 10        # 最低亮度%
+LIGHT_DUTY_MAX = 55        # 最高亮度%（>70 会加速 LED 老化）
+LIGHT_TARGET_MEAN = 110    # 目标平均亮度 0~255
+_light = None
+
+# 扫码前视觉对中：车可能没精确到点，码会偏在画面一侧。
+# 打开后先小步把码移到画面中央，再开始走镜扫描，避免一上来就把码扫出视野。
+ENABLE_CENTER_ALIGN = True
+
+
+def parse_task_code(payload):
+    """
+    解析任务码 "452+321+254+312" -> [4,5,2,3,2,1,2,5,4,3,1,2]
+    格式: 4组三位数用+连接, 共15字符。不合法返回 None。
+    """
+    if payload is None or len(payload) != 15:
+        return None
+    if payload[3] != '+' or payload[7] != '+' or payload[11] != '+':
+        return None
+    digits = []
+    for i, ch in enumerate(payload):
+        if i in (3, 7, 11):
+            continue
+        if not ch.isdigit():
+            return None
+        digits.append(int(ch))
+    if len(digits) != 12:
+        return None
+    return digits
+
+
+def qr_result_to_frame(digits):
+    """
+    把12位数字打包成13字节内容（不含帧头帧尾）：
+      [0x09, d1..d12]  → 实际发送时会再加 CHK 和 0x77
+    返回字节列表。
+    """
+    return [REPLY_QR] + list(digits)
+
+
+# ==================== UART 通信（双串口，与原工程一致）====================
+# 协议与 STM32 gcs 工程 bsp_vision.c 严格一致：
+#   [0x66][0x09][d1..d12][CHK][0x77]  共16字节
+#   CHK = 从 0x09 起累加到 d12，取低8位
+#
+# ★ 双串口分工（照抄原工程 双串口_YOLO11_深浅蓝通用目标版.py）：
+#   发送 TX：MaixCAM2 A21 / UART4_TX / /dev/ttyS4  → STM32 RX
+#   接收 RX：MaixCAM2 B1  / UART2_RX / /dev/ttyS2  ← STM32 TX
+#   A22(UART4_RX) 和 B0(UART2_TX) 不接、不配置。
+#   STM32 发来的扫码命令必须从 B1 读，从 A22 读是读不到的。
+UART_TX_PIN    = "A21"
+UART_TX_DEVICE = "/dev/ttyS4"
+UART_RX_PIN    = "B1"
+UART_RX_DEVICE = "/dev/ttyS2"
+UART_BAUD = 115200
+FRAME_HEAD = 0x66
+FRAME_TAIL = 0x77
+
+_uart = None       # 发送用（UART4/A21/ttyS4）
+_uart_rx = None    # 接收用（UART2/B1/ttyS2）
+
+
+def uart_init():
+    """初始化双串口：UART4 发送任务码，UART2 接收 STM32 命令。"""
+    global _uart, _uart_rx
+    try:
+        from maix import uart, pinmap, err
+        # 只配置 A21(UART4_TX) 和 B1(UART2_RX)，与原工程一致
+        try:
+            err.check_raise(pinmap.set_pin_function(UART_TX_PIN, "UART4_TX"),
+                            "A21 映射失败")
+            err.check_raise(pinmap.set_pin_function(UART_RX_PIN, "UART2_RX"),
+                            "B1 映射失败")
+        except Exception as exc:
+            print("      引脚映射跳过（可能已由系统配置）:", exc)
+
+        _uart = uart.UART(UART_TX_DEVICE, UART_BAUD)
+        print("      发送串口就绪: %s (%s) @ %d"
+              % (UART_TX_DEVICE, UART_TX_PIN, UART_BAUD))
+
+        try:
+            _uart_rx = uart.UART(UART_RX_DEVICE, UART_BAUD)
+            print("      接收串口就绪: %s (%s) @ %d"
+                  % (UART_RX_DEVICE, UART_RX_PIN, UART_BAUD))
+        except Exception as exc:
+            print("      接收串口打开失败（收不到STM32命令）:", exc)
+            _uart_rx = None
+        return _uart
+    except Exception as exc:
+        print("      UART 初始化失败（扫码结果无法发给STM32）:", exc)
+        _uart = None
+        _uart_rx = None
+        return None
+
+
+def uart_send_qr(digits):
+    """发送二维码帧给 STM32：16字节 [66][09][d1..d12][CHK][77]。"""
+    if _uart is None:
+        return False
+    body = qr_result_to_frame(digits)
+    chk = sum(body) & 0xFF
+    frame = bytes([FRAME_HEAD] + body + [chk, FRAME_TAIL])
+    try:
+        _uart.write(frame)
+        print("      [UART] 发送任务码帧: %s (共%d字节)"
+              % ("".join(map(str, digits)), len(frame)))
+        return True
+    except Exception as exc:
+        print("      [UART] 发送失败:", exc)
+        return False
+
+
+# ===== 接收 STM32 模式命令：[66][mode][target][CHK][77] =====
+CMD_MODE_QR = 0x01         # STM32 请求扫码（原工程 main6 协议）
+_cmd_rx = bytearray()
+
+
+def uart_poll_command():
+    """轮询 STM32 的模式命令（从 UART2/B1 读），返回 mode 或 None。"""
+    global _cmd_rx
+    if _uart_rx is None:
+        return None
+    try:
+        data = _uart_rx.read()
+        if data:
+            _cmd_rx.extend(data)
+    except Exception:
+        return None
+
+    while len(_cmd_rx) >= 5:
+        if _cmd_rx[0] != FRAME_HEAD:
+            del _cmd_rx[0]
+            continue
+        if _cmd_rx[4] != FRAME_TAIL:
+            del _cmd_rx[0]
+            continue
+        frame = bytes(_cmd_rx[:5])
+        del _cmd_rx[:5]
+        chk = (0x66 + frame[1] + frame[2]) & 0xFF
+        if frame[3] == chk:
+            return frame[1]
+    return None
+
+
+# ===== 低速扫描移动：MaixCAM 让 STM32 缓慢移动，边走边扫避开反光 =====
+SCAN_TYPE = 0x0B          # MaixCAM -> STM32 低速扫描移动指令
+# 帧: [66][0B][vx][vy][t][CHK][77]
+#   vx,vy = int8 车体系速度(mm/s)，缓慢建议 ±20~40
+#   t     = uint8 时长，0.1秒单位（20=2秒）
+
+# 扫描方向：车体平移，不改变航向。
+# 顺序设计成"先前后、再左右"，四个方向都覆盖，保证前后左右都会移动：
+#   前进 → 后退回原位 → 左移 → 右移回原位 → …… 循环
+SCAN_DIRS = [
+    (+30, 0),    # 前进（车头方向）
+    (-30, 0),    # 后退
+    (0, +30),    # 左移
+    (0, -30),    # 右移
+]
+SCAN_STEP_T = 20         # 每步移动时长（0.1s单位）= 2秒
+RESET_TYPE = 0x0D        # 复位指令：回到扫描起点
+
+# ===== 视觉对中（扫码前先把码移到画面中央）=====
+CENTER_TOL_PX = 40       # 码中心与画面中心的允许偏差（像素），小于它算已对中
+CENTER_KP = 0.35         # 像素偏差 → 车速(mm/s) 的比例系数
+CENTER_VMAX = 35         # 对中移动速度上限 mm/s（慢速接近，避免冲过头）
+CENTER_VMIN = 12         # 对中移动速度下限 mm/s（太小走不动）
+CENTER_STEP_T = 3        # 每次对中指令时长（0.1s单位）= 0.3秒，小步逼近
+CENTER_MAX_ITERS = 40    # 对中最多迭代次数，防卡死
+CENTER_SETTLE_S = 0.25   # 每步对中后等待稳定再取下一帧
+
+
+def uart_send_scan(vx, vy, t=SCAN_STEP_T):
+    """
+    发低速扫描移动指令给 STM32（非阻塞，发完立即返回，边走边扫）。
+    vx,vy: 车体系速度(mm/s)，int8；t: 时长(0.1s单位)。
+    """
+    if _uart is None:
+        return False
+    vx = max(-127, min(127, int(vx)))
+    vy = max(-127, min(127, int(vy)))
+    t = max(1, min(255, int(t)))
+    body = [SCAN_TYPE, vx & 0xFF, vy & 0xFF, t]
+    chk = sum(body) & 0xFF
+    frame = bytes([FRAME_HEAD] + body + [chk, FRAME_TAIL])
+    try:
+        _uart.write(frame)
+        return True
+    except Exception as exc:
+        print("      [扫描移动] 发送失败:", exc)
+        return False
+
+
+def uart_scan_stop():
+    """立即停止小车移动（vx=vy=0, t=0）。"""
+    return uart_send_scan(0, 0, 0)
+
+
+def uart_scan_reset(dx, dy, chunk=100):
+    """
+    发复位指令：让小车相对当前位置移动 (dx,dy) 回到扫描起点。
+    dx,dy: 相对位移(mm)，是"回到起点"需要走的量。
+
+    注意 int8 只能装 ±127，位移较大时分多段发送，每段不超过 chunk(默认100mm)，
+    否则会被截断成错误值、回不到原位。
+    """
+    if _uart is None:
+        return False
+
+    dx = int(dx)
+    dy = int(dy)
+    ok = True
+
+    while dx != 0 or dy != 0:
+        sx = max(-chunk, min(chunk, dx))
+        sy = max(-chunk, min(chunk, dy))
+        dx -= sx
+        dy -= sy
+
+        body = [RESET_TYPE, sx & 0xFF, sy & 0xFF, 0]
+        chk = sum(body) & 0xFF
+        frame = bytes([FRAME_HEAD] + body + [chk, FRAME_TAIL])
+        try:
+            _uart.write(frame)
+        except Exception as exc:
+            print("      [复位] 发送失败:", exc)
+            return False
+
+        # 给底盘执行这段位移的时间（按 30mm/s 保守估算，加 0.2s 余量）
+        pytime.sleep(max(abs(sx), abs(sy)) / 30.0 + 0.2)
+
+    print("      [复位] 已回到扫描起点")
+    return ok
+
+
+def light_init():
+    """初始化板载补光灯（B25/PWM6），默认关闭。失败不影响主流程。"""
+    global _light
+    if not AUTO_LIGHT:
+        return None
+    try:
+        from maix import pwm, pinmap
+        pinmap.set_pin_function("B25", "PWM6")   # cam_light_io=B25
+        _pwm = pwm.PWM(6, 10000, 0)              # 10kHz，占空比0=关
+        _light = {"pwm": _pwm, "duty": 0.0}
+        print("      板载补光灯就绪（PWM6/B25，自动模式）")
+    except Exception as exc:
+        print("      补光灯不可用（忽略）:", exc)
+        _light = None
+    return _light
+
+
+def light_adjust(img):
+    """
+    根据画面亮度自动调节补光灯（PWM 占空比）。
+      - 画面偏暗 → 提高占空比
+      - 画面过亮（反光/过曝）→ 降低占空比
+    """
+    if _light is None:
+        return
+    try:
+        arr = image.image2cv(img, ensure_bgr=False, copy=False)
+        mean = float(arr.mean())
+    except Exception:
+        try:
+            g = img.to_format(image.Format.FMT_GRAYSCALE)
+            arr = image.image2cv(g, ensure_bgr=False, copy=False)
+            mean = float(arr.mean())
+        except Exception:
+            return
+
+    try:
+        cur = _light["duty"]
+        if mean < LIGHT_TARGET_MEAN - 25:
+            new = min(LIGHT_DUTY_MAX, cur + 8)        # 偏暗→加亮
+        elif mean > LIGHT_TARGET_MEAN + 25:
+            new = max(0.0, cur - 8)                   # 过亮(反光)→减亮
+        else:
+            new = cur
+        if abs(new - cur) >= 3:
+            _light["pwm"].duty(new)
+            _light["duty"] = new
+            print("      [补光] 亮度=%.0f → duty=%.0f%%" % (mean, new))
+    except Exception:
+        pass
+
+
+def light_off():
+    if _light is not None:
+        try:
+            _light["pwm"].duty(0)
+            _light["duty"] = 0.0
+        except Exception:
+            pass
+
+
+def show_qr_unavailable(disp, stream):
+    """板载相机不可用时刷一张明确的提示画面。
+
+    背景：若只是停在 USB 摄像头的最后一帧，屏幕上还是"物料识别画面"，
+    现场会误判成"MaixCAM2 没跳到扫码状态"。这里画一张带文字的提示图，
+    同时推给图传，屏幕上立刻能看出是相机问题而不是流程没触发。
+    """
+    try:
+        w, h = 640, 480
+        if disp is not None:
+            w, h = disp.width(), disp.height()
+        tip = image.Image(w, h, image.Format.FMT_RGB888, bg=image.COLOR_BLACK)
+        tip.draw_string(20, 40, "QR MODE", image.COLOR_YELLOW, scale=2.0)
+        tip.draw_string(20, 120, "BOARD CAM FAILED", image.COLOR_RED, scale=1.4)
+        tip.draw_string(20, 190, "check MIPI camera", image.COLOR_WHITE, scale=1.0)
+        if disp is not None:
+            disp.show(tip)
+        if stream is not None:
+            stream.write(tip.to_format(image.Format.FMT_JPEG).to_bytes())
+    except Exception as exc:
+        print("      提示画面绘制失败:", exc)
+
+
+def open_qr_camera():
+    """打开板载摄像头用于扫码，从低分辨率开始（快），并设置手动曝光压制反光。
+
+    关键：camera.Camera() 构造成功不代表能真正取到帧。
+    之前只判断构造是否抛异常，导致板载相机实际打不开时，
+    屏幕一直停留在 USB 摄像头的最后一帧，看起来像"没跳到扫码状态"。
+    所以这里必须真正 read() 几帧验证，出不了图就换分辨率/返回 None。
+    """
+    from maix import camera
+    for w, h in QR_RESOLUTIONS:
+        if app.need_exit():
+            return None
+        try:
+            cam = camera.Camera(w, h)
+        except Exception as exc:
+            print("      扫码相机 %dx%d 打开失败: %s" % (w, h, exc))
+            continue
+
+        # 真正读几帧验证：能构造 != 能出图
+        got = False
+        for _ in range(QR_WARMUP_FRAMES):
+            if app.need_exit():
+                break
+            frame = cam.read(block=True, block_ms=300)
+            if frame is not None and frame.width() > 0:
+                got = True
+        if not got:
+            print("      扫码相机 %dx%d 打开后取不到图像，换下一档" % (w, h))
+            try:
+                cam.close()
+            except Exception:
+                pass
+            continue
+
+        # 手动曝光：降低曝光值可压制靶子纸反光造成的高光过曝
+        if QR_EXPOSURE_US > 0:
+            try:
+                cam.exposure(QR_EXPOSURE_US)
+                print("      扫码相机: %dx%d 曝光=%dus（手动，压制反光）"
+                      % (w, h, QR_EXPOSURE_US))
+            except Exception as exc:
+                print("      扫码相机: %dx%d（曝光设置失败，用自动: %s）" % (w, h, exc))
+        else:
+            print("      扫码相机: %dx%d（自动曝光）" % (w, h))
+        return cam
+    print("      板载摄像头全部分辨率都不可用")
+    return None
+
+
+def _qr_try_detect(img, level=0):
+    """
+    二维码检测，按 level 分级处理：
+      level 0 - 快速：原图直接识别（640x480 下很快）
+      level 1 - 二值化：灰度+binary，压制反光灰阶
+      level 2 - 灰度：仅灰度化
+    返回 (payload, qr_obj) 或 (None, None)。
+    注意：不再用"放大2倍"，那是帧率低的元凶。
+    """
+    # level 0：原图直接识别（最快）
+    if level <= 0:
+        try:
+            qrs = img.find_qrcodes()
+            if qrs:
+                return qrs[0].payload(), qrs[0]
+        except Exception:
+            pass
+        return None, None
+
+    # level 1：抗反光多策略（反光严重时启用）
+    if level == 1:
+        # 策略a：灰度图（find_qrcodes 内部自带 Otsu 二值化，对反光有一定抑制）
+        try:
+            g = img.to_format(image.Format.FMT_GRAYSCALE)
+            qrs = g.find_qrcodes()
+            if qrs:
+                return qrs[0].payload(), qrs[0]
+        except Exception:
+            pass
+        # 策略b：显式二值化后再识别（阈值 128，亮区白/暗区黑）
+        try:
+            g = img.to_format(image.Format.FMT_GRAYSCALE)
+            bw = g.binary([[128, 255]], invert=False, copy=True)
+            qrs = bw.find_qrcodes()
+            if qrs:
+                return qrs[0].payload(), qrs[0]
+        except Exception:
+            pass
+        return None, None
+
+    return None, None
+
+
+def _qr_multi_exposure_detect(cam):
+    """
+    多曝光兜底：依次用不同曝光值拍帧识别。
+    塑封膜反光在不同曝光下表现不同——短曝光高光不过曝，
+    往往能露出被亮斑覆盖的二维码。任一曝光识别成功即返回。
+    返回 (payload, qr_obj, frame) 或 (None, None, None)。
+    """
+    if not MULTI_EXPOSURE_ENABLE or cam is None:
+        return None, None, None
+    orig = None
+    try:
+        orig = cam.exposure()      # 记住原曝光
+    except Exception:
+        pass
+    try:
+        for ev in MULTI_EXPOSURES:
+            if app.need_exit():
+                return None, None, None
+            try:
+                cam.exposure(int(ev))
+                pytime.sleep(0.06)     # 等曝光生效+ISP稳定
+                img = cam.read()
+                if img is None:
+                    continue
+                # 先用快速识别，再试二值化
+                payload, qr = _qr_try_detect(img, level=0)
+                if not payload:
+                    payload, qr = _qr_try_detect(img, level=1)
+                if payload:
+                    print("      [多曝光] 曝光 %dus 识别成功" % ev)
+                    return payload, qr, img
+            except Exception:
+                continue
+    finally:
+        # 恢复原曝光
+        if orig is not None:
+            try:
+                cam.exposure(int(orig))
+            except Exception:
+                pass
+    return None, None, None
+
+
+def qr_center_align(cam_qr, disp, stream, timeout_s=12.0, on_result=None):
+    """
+    扫码前的视觉对中 + 同步扫码：把二维码移动到画面正中央。
+
+    背景：车可能没能精确到达扫码任务点，码会偏在画面一侧。
+    直接在偏的位置开始大幅扫描容易把码扫出视野，所以先小步对准。
+    对齐过程中【同时持续解码】——码本来就看得清时，不必等对齐完，
+    直接就能拿到任务码。
+
+    做法（闭环）：
+      1. 每帧找码并尝试解码；解出有效任务码 → 立刻停、回起点、返回
+      2. 否则算码中心与画面中心的像素偏差 (dx, dy)
+      3. 偏差 > CENTER_TOL_PX 时，按比例换算成低速平移指令发给 STM32
+         小步逼近（CENTER_STEP_T = 0.3s一次），避免冲过头
+      4. 偏差进入容差 → 返回 True（已对中，交给后续扫描）
+      5. 一直找不到码 → 返回 False，交给后续扫描
+
+    dx>0 码偏画面右侧 → 车右移 → vy 取负（vy正=车左移）
+    dy>0 码偏画面下方 → 车后退 → vx 取负（vx正=前进）
+
+    返回 (digits, aligned)：
+      digits 非 None = 对中过程中已读到任务码（应直接结束扫码）
+      aligned=True  = 已把码摆到中央，可以开始扫描
+      aligned=False = 没找到码/放弃，交给普通扫描流程
+    """
+    if not ENABLE_CENTER_ALIGN:
+        return None, False
+
+    print("      [对中] 检查二维码是否在画面中央（对中同时解码）...")
+    t0 = pytime.monotonic()
+    cand = None
+    cand_cnt = 0
+
+    for _ in range(CENTER_MAX_ITERS):
+        if pytime.monotonic() - t0 > timeout_s:
+            print("      [对中] 超时，转普通扫描")
+            return None, False
+
+        img = cam_qr.read()
+        if img is None:
+            pytime.sleep(0.01)
+            continue
+
+        payload, qr = _qr_try_detect(img, level=0)
+        if qr is None:
+            payload, qr = _qr_try_detect(img, level=1)
+
+        # ---- 对齐过程中同步解码：连续2帧相同任务码即认定成功 ----
+        digits = parse_task_code(payload) if payload else None
+        if digits:
+            if digits == cand:
+                cand_cnt += 1
+            else:
+                cand = digits
+                cand_cnt = 1
+            if cand_cnt >= 2:
+                print("      [对中] 对中过程已读到任务码: %s"
+                      % "".join(map(str, digits)))
+                uart_scan_stop()
+                # 对中已经移动过的话，这里由调用方统一回起点
+                return digits, True
+        else:
+            cand_cnt = 0
+
+        if qr is None:
+            print("      [对中] 视野内未找到二维码，转普通扫描")
+            return None, False
+
+        w, h = img.width(), img.height()
+        cx_img, cy_img = w // 2, h // 2
+        try:
+            qcx = qr.x() + qr.w() // 2
+            qcy = qr.y() + qr.h() // 2
+        except Exception:
+            return None, False
+
+        err_x = qcx - cx_img     # >0 码偏右
+        err_y = qcy - cy_img     # >0 码偏下
+
+        # 画面显示：中心十字 + 码中心连线
+        try:
+            img.draw_line(cx_img - 20, cy_img, cx_img + 20, cy_img,
+                          image.COLOR_RED, 1)
+            img.draw_line(cx_img, cy_img - 20, cx_img, cy_img + 20,
+                          image.COLOR_RED, 1)
+            img.draw_line(cx_img, cy_img, qcx, qcy, image.COLOR_GREEN, 2)
+            img.draw_rect(qr.x(), qr.y(), qr.w(), qr.h(), image.COLOR_GREEN, 2)
+        except Exception:
+            pass
+
+        if disp is not None:
+            try:
+                if (w, h) != (disp.width(), disp.height()):
+                    disp.show(img.resize(disp.width(), disp.height()))
+                else:
+                    disp.show(img)
+            except Exception:
+                pass
+        if stream is not None:
+            try:
+                stream.write(img.to_format(image.Format.FMT_JPEG).to_bytes())
+            except Exception:
+                pass
+
+        if abs(err_x) <= CENTER_TOL_PX and abs(err_y) <= CENTER_TOL_PX:
+            print("      [对中] 已居中（偏差 x=%+d y=%+d px）" % (err_x, err_y))
+            uart_scan_stop()
+            return None, True
+
+        # 按比例换算速度：码偏右(err_x>0) → 车右移 → vy<0
+        vy = -CENTER_KP * err_x
+        vx = -CENTER_KP * err_y
+
+        def _clamp(v):
+            if v > CENTER_VMAX:
+                v = CENTER_VMAX
+            elif v < -CENTER_VMAX:
+                v = -CENTER_VMAX
+            if 0.0 < v < CENTER_VMIN:
+                v = CENTER_VMIN
+            elif -CENTER_VMIN < v < 0.0:
+                v = -CENTER_VMIN
+            return v
+
+        vx = _clamp(vx)
+        vy = _clamp(vy)
+
+        # 单轴死区：该轴已进入容差就不用动
+        if abs(err_y) <= CENTER_TOL_PX:
+            vx = 0.0
+        if abs(err_x) <= CENTER_TOL_PX:
+            vy = 0.0
+
+        print("      [对中] 偏差 x=%+d y=%+d px → vx=%+.0f vy=%+.0f mm/s"
+              % (err_x, err_y, vx, vy))
+        uart_send_scan(int(vx), int(vy), CENTER_STEP_T)
+
+        pytime.sleep(CENTER_STEP_T * 0.1 + CENTER_SETTLE_S)
+
+    print("      [对中] 达到迭代上限，转普通扫描")
+    uart_scan_stop()
+    return None, False
+
+
+def qr_scan_loop(cam_qr, disp, stream, on_result=None, timeout_s=60,
+                 enable_move=True, still_s=4.0):
+    """
+    扫码循环（视觉对中 → 静止扫描 → 前后左右走镜扫描 → 多曝光兜底）：
+
+    策略：
+      0. 先做视觉对中：码不在画面中央就先小步挪过去；
+         对中过程同步解码，码本来清晰时可直接拿到任务码
+      1. 对中完成后每帧分级识别（原图 → 灰度 → 二值化）
+      2. 连续失败 → 触发多曝光兜底（短/中/长曝光各拍一帧）
+      3. 静止扫 still_s 秒仍失败 → 前后左右平移往复，全程持续扫码
+         （方向顺序：前进→后退→左移→右移，四个方向都覆盖）
+      4. 扫到码 → 立即停止 + 复位回起点 + 投屏任务码
+    """
+    print("      扫码模式（开镜扫描）：对准二维码 ...（最多 %d 秒）"
+          % timeout_s)
+    t0 = pytime.monotonic()
+    cand = None
+    cand_cnt = 0
+    fail_streak = 0
+    last_show = 0.0
+    last_light = 0.0
+    scan_step = 0          # 当前扫描步序号
+    still_start = pytime.monotonic()   # 本轮静止扫描起点
+    scan_phase = 0         # 0=先静止扫 still_s 秒；1=前后左右往复
+    move_end = 0.0         # 当前这段移动的结束时刻
+    last_multi = 0.0       # 上次多曝光尝试时刻（限速）
+
+    # ===== 步骤0：视觉对中 =====
+    # 车可能没精确到点，码偏在画面一侧。先小步把码挪到中央，
+    # 避免一上来大幅扫描就把码扫出视野。对中过程同步解码，
+    # 若码本来清晰可见，这里就能直接拿到任务码。
+    if enable_move and ENABLE_CENTER_ALIGN:
+        early_digits, _aligned = qr_center_align(
+            cam_qr, disp, stream, timeout_s=12.0)
+        if early_digits:
+            # 对中过程中已读到任务码：直接结束，回起点在下面统一处理
+            print("      对中阶段即扫码成功: %s"
+                  % "".join(map(str, early_digits)))
+            uart_scan_stop()
+            for _ in range(5):
+                if on_result is not None:
+                    on_result(early_digits)
+                pytime.sleep(0.06)
+            return early_digits
+
+    still_start = pytime.monotonic()   # 重新计时：对中耗时不计入静止扫描
+
+    while not app.need_exit():
+        if pytime.monotonic() - t0 > timeout_s:
+            print("      扫码超时，未识别到有效二维码")
+            # 退出前必须停掉移动：否则 STM32 会继续执行最后一条移动指令，
+            # 车会在后面的任务点里一直缓慢移动。
+            uart_scan_stop()
+            return None
+
+        img = cam_qr.read()
+        if img is None:
+            pytime.sleep(0.01)
+            continue
+
+        now = pytime.monotonic()
+
+        # 自动补光
+        if AUTO_LIGHT and (now - last_light) >= 0.3:
+            last_light = now
+            light_adjust(img)
+
+        # 分级识别
+        level = 1 if fail_streak >= 8 else 0
+        payload, qr = _qr_try_detect(img, level=level)
+
+        # 多曝光兜底：连续失败 20 帧（约1秒）触发一次，换不同曝光再试
+        if not payload and MULTI_EXPOSURE_ENABLE and fail_streak >= 20 \
+                and (now - last_multi) >= 1.5:
+            last_multi = now
+            mp, mq, mimg = _qr_multi_exposure_detect(cam_qr)
+            if mp:
+                payload, qr = mp, mq
+                if mimg is not None:
+                    img = mimg
+
+        digits = parse_task_code(payload) if payload else None
+
+        if digits:
+            fail_streak = 0
+            if digits == cand:
+                cand_cnt += 1
+            else:
+                cand = digits
+                cand_cnt = 1
+            if cand_cnt >= 2:
+                print("      扫码成功: %s -> %s（连续%d帧，level=%d，扫描步%d）"
+                      % ("".join(map(str, digits)), digits, cand_cnt,
+                         level, scan_step))
+                if qr is not None:
+                    try:
+                        img.draw_rect(qr.x(), qr.y(), qr.w(), qr.h(),
+                                      image.COLOR_GREEN, 3)
+                    except Exception:
+                        pass
+                # 扫到码：先停小车，再投任务码。
+                # 不再发"复位回起点"指令：按新流程，扫到码后车直接去下一个任务点，
+                # 回原工作点等待反而会耽误时间。
+                uart_scan_stop()
+                for _ in range(5):
+                    if on_result is not None:
+                        on_result(digits)
+                    pytime.sleep(0.06)
+                return digits
+        else:
+            fail_streak += 1
+            cand_cnt = 0
+
+        # ---- 开镜扫描：静止扫 still_s 秒失败后，进入「前后左右平移往复」，全程扫码 ----
+        # 阶段0：先静止扫 still_s 秒（给一次初始机会）
+        # 阶段1：连续往复——前进 → 后退 → 左移 → 右移 → …… 每段结束立即发下一段，
+        #        扫码在每帧持续进行。方向覆盖前后左右，纯平移不转向。
+        if enable_move:
+            if scan_phase == 0:
+                if (now - still_start) >= still_s:
+                    scan_phase = 1
+                    move_end = now          # 立即开始第一段移动
+                    print("      [扫描] 静止扫描无果，开始前后左右平移往复")
+            else:
+                # 上一段移动已结束 → 立即发下一段（不停顿）
+                if now >= move_end:
+                    vx, vy = SCAN_DIRS[scan_step % len(SCAN_DIRS)]
+                    uart_send_scan(vx, vy, SCAN_STEP_T)
+                    seg = SCAN_STEP_T * 0.1
+                    if vx > 0:
+                        dir_txt = "前进"
+                    elif vx < 0:
+                        dir_txt = "后退"
+                    elif vy > 0:
+                        dir_txt = "左移"
+                    else:
+                        dir_txt = "右移"
+                    print("      [扫描] %s %dmm/s×%dms（移动中持续扫码）"
+                          % (dir_txt, max(abs(vx), abs(vy)), SCAN_STEP_T * 100))
+                    scan_step += 1
+                    # 本段移动时长结束后立即进入下一段
+                    move_end = now + seg
+
+        # 显示与图传
+        if now - last_show >= 0.1:
+            last_show = now
+            # 画瞄准网格辅助观察（开镜感）
+            try:
+                w, h = img.width(), img.height()
+                cx, cy = w // 2, h // 2
+                img.draw_line(cx - 20, cy, cx + 20, cy, image.COLOR_RED, 1)
+                img.draw_line(cx, cy - 20, cx, cy + 20, image.COLOR_RED, 1)
+            except Exception:
+                pass
+            if disp is not None:
+                try:
+                    if (img.width(), img.height()) != (disp.width(), disp.height()):
+                        disp.show(img.resize(disp.width(), disp.height()))
+                    else:
+                        disp.show(img)
+                except Exception:
+                    pass
+            if stream is not None:
+                try:
+                    stream.write(img.to_format(image.Format.FMT_JPEG).to_bytes())
+                except Exception:
+                    pass
+
+    return None
+
+
+def is_usb_video_device(device_path):
+    name = device_path.split("/")[-1]
+    try:
+        link = os.path.realpath("/sys/class/video4linux/" + name + "/device").lower()
+        if any(k in link for k in ("usb", "uvc", "xhci", "dwc3")):
+            return True
+        name_file = "/sys/class/video4linux/" + name + "/name"
+        if os.path.exists(name_file):
+            with open(name_file) as f:
+                dname = f.read().strip().lower()
+            if any(k in dname for k in ("usb", "uvc", "camera")):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def list_video_devices():
+    devices = ["/dev/" + n for n in os.listdir("/dev") if n.startswith("video")]
+
+    def num(p):
+        d = "".join(c for c in p if c.isdigit())
+        return int(d) if d else 0
+
+    devices.sort(key=num)
+    usb = [p for p in devices if is_usb_video_device(p)]
+    return usb if usb else devices
+
+
+def try_open_video_device(path):
+    if app.need_exit():
+        return None
+    cap = cv2.VideoCapture(path, cv2.CAP_V4L2)
+    if not cap.isOpened():
+        cap.release()
+        return None
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+    cap.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    pytime.sleep(0.3)
+    frame = None
+    for _ in range(5):
+        if app.need_exit():
+            cap.release()
+            return None
+        ret, f = cap.read()
+        if ret and f is not None:
+            frame = f
+    if app.need_exit() or frame is None or float(frame.mean()) < 5.0:
+        cap.release()
+        return None
+    return cap
+
+
+def open_usb_camera(wait_seconds=10):
+    switch_usb_to_host()
+    waited = 0
+    tick = 0
+    while waited < wait_seconds:
+        if app.need_exit():
+            break
+        for dev in ([USB_DEVICE_PATH] if USB_DEVICE_PATH else list_video_devices()):
+            if os.path.exists(dev):
+                cap = try_open_video_device(dev)
+                if cap is not None:
+                    return cap, dev
+        pytime.sleep(0.5)
+        waited += 0.5
+        tick += 1
+        if tick % 20 == 0:
+            print("      等待摄像头... %ds | /dev/video=%s" % (int(waited), list_video_devices()))
+    return None, None
+
+
+STREAM_HTML = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>MaixCAM2 YOLO 图传</title></head>
+<body style="margin:0;background:#111;text-align:center">
+<h3 style="color:#ddd;font-family:sans-serif">MaixCAM2 · USB摄像头 YOLO 识别图传</h3>
+<img src="/stream" alt="stream" style="max-width:100%">
+</body></html>"""
+
+
+def to_jpeg(img):
+    try:
+        return img.to_jpeg()
+    except AttributeError:
+        return img.to_format(image.Format.FMT_JPEG)
+
+
+def push_frame(stream, frame):
+    img = image.cv2image(frame, bgr=True, copy=True)
+    try:
+        stream.write(to_jpeg(img))
+    except Exception:
+        stream.write(img)
+
+
+def main():
+    key_obj = None
+    cap = None
+    stream = None
+    qr_cam = None
+    try:
+        try:
+            key_obj = key.Key(on_exit_key)
+        except Exception as exc:
+            print("      按键初始化失败（可忽略）:", exc)
+            key_obj = None
+        try:
+            switch_usb_to_host()
+        except Exception as exc:
+            print("      切HOST失败（可忽略）:", exc)
+
+        print("[1/3] 启动 WiFi 图传 ...")
+        stream = http.JpegStreamer(port=8000)
+        stream.set_html(STREAM_HTML)
+        print("      纯净画面: http://{}:8000/stream".format(stream.host()))
+        print("      start ->", stream.start())
+
+        # 初始化显示（失败不致命，降级为纯图传，避免闪退回菜单）
+        try:
+            disp = display.Display()
+            print("      本地显示: 可用")
+        except Exception as exc:
+            print("      本地显示不可用（仅图传）:", exc)
+            disp = None
+
+        # ===== 纯采集模式：只推原图，跳过YOLO/扫码，画面干净帧率高 =====
+        if os.path.exists(CAPTURE_FLAG):
+            print("[纯采集模式] 已启用（存在 %s）" % CAPTURE_FLAG)
+            print("              只推纯原图，无识别框、无扫码流程")
+            while not app.need_exit():
+                if cap is None:
+                    cap, dev = open_usb_camera(wait_seconds=3)
+                    if cap is not None:
+                        print("              摄像头已连接:", dev)
+                    else:
+                        pytime.sleep(0.2)
+                        continue
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    pytime.sleep(0.02)
+                    continue
+                # 本地显示原图
+                if disp is not None:
+                    try:
+                        disp.show(image.cv2image(frame, bgr=True))
+                    except Exception:
+                        pass
+                # 推纯原图（无框）
+                push_frame(stream, frame)
+            # 不会走到这里
+            return
+
+        print("[2/3] 加载 YOLO 模型 ...")
+        detector, labels = load_detector()
+
+        print("[3/3] 初始化 UART（扫码结果发给STM32）...")
+        uart_init()
+        light_init()   # 板载补光灯（扫码时自动调节）
+
+        # ===== 自动扫码流程参数 =====
+        # 流程：上电 → 先正常识别物料 AUTO_QR_DELAY_S 秒 → 切扫码
+        #       → 扫到码投屏并保持 AUTO_QR_HOLD_S 秒 → 回识别物料模式
+        AUTO_QR_ENABLE = False      # 关闭定时自动扫码，改为 STM32 命令驱动（原工程流程）
+        AUTO_QR_DELAY_S = 10        # 上电后先识别物料多久，再开始扫码
+        AUTO_QR_HOLD_S = 10         # 扫到码后停留多久再回识别模式
+        auto_qr_deadline = (pytime.monotonic() + AUTO_QR_DELAY_S) if AUTO_QR_ENABLE else None
+        auto_qr_done = not AUTO_QR_ENABLE
+        if AUTO_QR_ENABLE:
+            print("      上电先识别物料 %d 秒，之后自动切扫码" % AUTO_QR_DELAY_S)
+
+        print("      识别循环启动；等待摄像头...")
+
+        fps = 0.0
+        fps_last = pytime.monotonic()
+        frame_count = 0
+        stream_tick = 0
+        raw_tick = 0
+        fails = 0
+        # 等待摄像头时的占位画面（避免黑屏）；display 不可用时跳过
+        idle = None
+        if disp is not None:
+            try:
+                idle = image.Image(disp.width(), disp.height(), image.Format.FMT_RGB888, bg=image.COLOR_BLACK)
+                idle.draw_string(20, 20, "Waiting for USB camera...", image.COLOR_WHITE, scale=1.6)
+            except Exception:
+                idle = None
+
+        while not app.need_exit():
+            # ---- 轮询 STM32 模式命令（原工程流程：STM32 走到扫码点发 MODE_QR）----
+            _cmd = uart_poll_command()
+            if _cmd == CMD_MODE_QR:
+                print("[UART] 收到 STM32 扫码请求 (MODE_QR)")
+                _QR_REQUEST["flag"] = True
+                _QR_REQUEST["auto"] = True
+
+            # ---- 自动扫码：到点触发（前 AUTO_QR_DELAY_S 秒仍是识别物料模式）----
+            if (not auto_qr_done) and auto_qr_deadline is not None:
+                if pytime.monotonic() >= auto_qr_deadline:
+                    auto_qr_done = True
+                    _QR_REQUEST["flag"] = True
+                    _QR_REQUEST["auto"] = True
+                    print("[自动扫码] %d 秒到，切换扫码模式" % AUTO_QR_DELAY_S)
+
+            # ---- 扫码请求（按键 或 自动触发）----
+            if _QR_REQUEST["flag"]:
+                _QR_REQUEST["flag"] = False
+                is_auto = _QR_REQUEST.get("auto", False)
+                _QR_REQUEST["auto"] = False
+                print("[扫码] 释放USB摄像头，切换板载相机 ...")
+                if cap is not None:
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+                    cap = None
+                qr_cam = open_qr_camera()
+                if qr_cam is None:
+                    # 板载相机打不开：不能停在 USB 摄像头的最后一帧，
+                    # 那看起来像"没跳到扫码状态"。这里明确刷成扫码提示画面，
+                    # 并把失败原因显示到屏幕/图传上，便于现场判断。
+                    print("      板载相机打开失败，切到扫码提示画面")
+                    show_qr_unavailable(disp, stream)
+                else:
+                    # 扫码成功 → 通过 UART 把任务码发给 STM32（显示到串口屏）
+                    # ★ 超时必须与 STM32 扫码等待窗口一致（STM32 等 30 秒）。
+                    #   原来这里是 120 秒：STM32 超时离开扫码点后，MaixCAM 还在扫描
+                    #   并持续下发移动指令，导致车在后续每个任务点都缓慢移动。
+                    timeout = QR_SCAN_TIMEOUT_S
+                    digits = qr_scan_loop(qr_cam, disp, stream,
+                                          on_result=uart_send_qr,
+                                          timeout_s=timeout)
+                    try:
+                        qr_cam.close()
+                    except Exception:
+                        pass
+                    qr_cam = None
+                    light_off()   # 扫码结束，关闭补光灯省电
+                    if digits:
+                        print("      任务码: %s" % "".join(map(str, digits)))
+                        if is_auto:
+                            # 保持 AUTO_QR_HOLD_S 秒，持续重发确保串口屏收到
+                            print("[自动扫码] 保持显示 %d 秒 ..." % AUTO_QR_HOLD_S)
+                            hold_end = pytime.monotonic() + AUTO_QR_HOLD_S
+                            while pytime.monotonic() < hold_end and not app.need_exit():
+                                uart_send_qr(digits)
+                                if disp is not None:
+                                    try:
+                                        tip = image.Image(disp.width(), disp.height(),
+                                                          image.Format.FMT_RGB888,
+                                                          bg=image.COLOR_BLACK)
+                                        tip.draw_string(20, 40, "TASK CODE",
+                                                        image.COLOR_GREEN, scale=1.6)
+                                        tip.draw_string(20, 90, "".join(map(str, digits)),
+                                                        image.COLOR_GREEN, scale=2.0)
+                                        left = int(hold_end - pytime.monotonic())
+                                        tip.draw_string(20, 150, "back in %d s" % max(0, left),
+                                                        image.COLOR_WHITE, scale=1.2)
+                                        disp.show(tip)
+                                    except Exception:
+                                        pass
+                                pytime.sleep(0.5)
+                    else:
+                        print("      未识别到有效二维码")
+                    print("[扫码] 恢复USB摄像头，回到识别模式 ...")
+                continue
+
+            if cap is None:
+                cap, dev = open_usb_camera(wait_seconds=3)
+                if cap is not None:
+                    fails = 0
+                    print("      摄像头已连接:", dev)
+                elif idle is not None and disp is not None:
+                    disp.show(idle)  # 刷新占位画面，避免黑屏
+                continue
+
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                fails += 1
+                if fails >= 10:
+                    print("      摄像头掉线，重新等待...")
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+                    cap = None
+                    fails = 0
+                pytime.sleep(0.02)
+                continue
+            fails = 0
+
+            # YOLO 逐帧推理 + 按原工程逻辑画框、坐标
+            detections = yolo_detections(detector, labels, frame)
+            show = frame.copy()
+            for item in detections:
+                draw_detection(show, item)
+
+            # 诊断：每秒输出一次原始检测（含低分），用于排查"识别不出"
+            raw_tick += 1
+            if raw_tick % 30 == 0:
+                try:
+                    mw2, mh2 = detector.input_width(), detector.input_height()
+                    rgb2 = cv2.cvtColor(cv2.resize(frame, (mw2, mh2)), cv2.COLOR_BGR2RGB)
+                    mi2 = image.cv2image(rgb2, bgr=False)
+                    raws = detector.detect(mi2, conf_th=0.05, iou_th=YOLO_IOU)
+                    if raws:
+                        print("  [RAW] " + " | ".join(
+                            "%s:%.2f" % (labels[int(o.class_id)], float(o.score))
+                            for o in raws[:8]))
+                    else:
+                        print("  [RAW] 无任何检测")
+                except Exception:
+                    pass
+
+            frame_count += 1
+            now = pytime.monotonic()
+            if now - fps_last >= 1.0:
+                fps = frame_count / (now - fps_last)
+                frame_count = 0
+                fps_last = now
+                print("FPS:%.1f DET:%d" % (fps, len(detections)))
+                # 打印每个目标的类别、置信度、中心坐标，供上位机/串口使用
+                for item in detections:
+                    print("  %s %.2f (%d,%d)" % (
+                        item["label"], item["score"], item["cx"], item["cy"]))
+
+            # 本地屏幕显示带识别框的画面（容错）
+            if disp is not None:
+                try:
+                    disp.show(image.cv2image(show, bgr=True))
+                except Exception:
+                    disp = None
+                    print("      本地显示中断，改用纯图传")
+
+            stream_tick += 1
+            if stream_tick % STREAM_EVERY == 0:
+                push_frame(stream, show)  # 图传画面也带识别框
+
+    except KeyboardInterrupt:
+        pass
+    except Exception as exc:
+        print("运行异常:", exc)
+    finally:
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+        if key_obj is not None:
+            try:
+                key_obj.close()
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    main()

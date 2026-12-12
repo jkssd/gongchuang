@@ -1,0 +1,15 @@
+circle1
+circle2
+circle3
+red
+yellow
+dblue
+green
+black
+lblue
+cirred
+ciryel
+cirdbl
+cirgre
+cirbla
+cirlbl

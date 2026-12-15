@@ -11,6 +11,7 @@ MaixCAM2：USB 摄像头(HOST) + YOLO11 识别 + WiFi 无线图传
 模型：/root/models/gongchuang_v4/model.mud（16类，含 dblue/lblue/purple）
       三尺度 4D 输出，输入 320x256。
 """
+import math
 import os
 import time as pytime
 
@@ -38,15 +39,14 @@ MODEL_CANDIDATES = (
 YOLO_CONF = 0.15          # 模型推理阶段的原始阈值
 YOLO_IOU = 0.45
 YOLO_DUAL_BUFF = False
-MATERIAL_MIN_SCORE = 0.40  # 物料二次过滤阈值
+MATERIAL_MIN_SCORE = 0.40  # 新目标的最小置信度
+OCCLUDED_MIN_SCORE = 0.20
+OCCLUDED_MAX_AGE = 0.65
 RING_MIN_SCORE = 0.25
 
-# 类别映射（与模型 labels 顺序严格对应，见 ALL_LABELS）
-# 注意：这不是按索引查表，只是颜色名集合，供阈值分类用
-COLOR_LABELS = {
-    3: "red", 4: "yellow", 5: "dblue",
-    6: "green", 7: "black", 8: "lblue",
-}
+# 任务码颜色编号 → MaixCAM 模型类别名。
+RAW_COLOR_LABELS = {1: "red", 2: "yellow", 3: "dblue",
+                    4: "green", 5: "black", 6: "lblue"}
 RING_LABELS = ("circle1", "circle2", "circle3")
 ALL_LABELS = (
     "circle1", "circle2", "circle3", "red", "yellow", "dblue", "green",
@@ -61,7 +61,7 @@ BOX_BGR = {
     "cirgre": (0, 180, 0), "cirbla": (100, 100, 100), "cirlbl": (200, 200, 0),
     "purple": (200, 0, 200),
 }
-MATERIAL_LABELS = set(COLOR_LABELS.values())
+MATERIAL_LABELS = set(RAW_COLOR_LABELS.values())
 KNOWN_LABELS = set(ALL_LABELS)
 
 USB_ROLE_PATH = "/sys/class/usb_role/8000000.dwc3-role-switch/role"
@@ -77,23 +77,32 @@ _QR_REQUEST = {"flag": False, "press_ms": 0}
 
 
 def on_exit_key(key_id, state):
+    """按键：按下即进入扫码模式。
+
+    修复要点（现场两个问题）：
+      1) 原来只在"按键释放"时触发扫码，且要求固件上报 KEY_RELEASED；
+         若固件只上报 PRESSED，按键永远无效。
+      2) 原来"长按 >= 1200ms"会调用 app.set_exit_flag(True) 退出应用，
+         于是按键经常表现为"回到桌面菜单"，而不是进入扫码模式。
+    现在：按下立刻进入扫码；任何情况下都不再通过按键退出应用
+    （需要退出请用 SSH kill，或直接断电）。
+    """
     if key_id in (key.Keys.KEY_NONE, key.Keys.KEY_POWER):
         return
-    # 兼容不同固件的按键状态枚举（PRESSED / RELEASED）
+
     pressed = getattr(key.State, "KEY_PRESSED", None)
     released = getattr(key.State, "KEY_RELEASED", None)
-    if state == pressed:
-        _QR_REQUEST["press_ms"] = pytime.monotonic() * 1000
-    elif released is not None and state == released:
-        t0 = _QR_REQUEST.get("press_ms", 0)
-        if t0:
-            held = pytime.monotonic() * 1000 - t0
-            _QR_REQUEST["press_ms"] = 0
-            if held >= 1200:
-                print("      长按退出")
-                app.set_exit_flag(True)      # 长按 = 退出
-            else:
-                _QR_REQUEST["flag"] = True   # 短按 = 扫码
+
+    if pressed is not None and state == pressed:
+        print("      [按键] 按下 -> 进入扫码模式")
+        _QR_REQUEST["flag"] = True
+        return
+    if released is not None and state == released:
+        return                      # 释放不做任何事（尤其不退出应用）
+
+    # 状态枚举不认识时，保守地当作"请求扫码"，保证按键一定有用
+    print("      [按键] 未知状态 -> 进入扫码模式")
+    _QR_REQUEST["flag"] = True
 
 
 def find_model_path():
@@ -145,7 +154,31 @@ def load_detector():
     return detector, labels
 
 
-def yolo_detections(detector, labels, frame):
+def blue_color_from_roi(frame, x0, y0, x1, y1):
+    """Refine blue shades from the central surface, independently of exposure."""
+    mx, my = (x1 - x0) // 4, (y1 - y0) // 4
+    patch = frame[y0 + my:y1 - my:2, x0 + mx:x1 - mx:2]
+    if patch.size < 36:
+        return None
+    b, g, r = patch.reshape(-1, 3).astype(np.float32).T
+    # Keep chromatic blue/cyan pixels, excluding dark noise and clipped highlights.
+    valid = ((b >= 24) & (b < 250) & (g < 250) &
+             (b > 1.17 * r) & (g < 1.20 * b))
+    if np.count_nonzero(valid) < max(8, 0.4 * b.size):
+        return None
+    gb = g[valid] / b[valid]
+    rb = r[valid] / b[valid]
+    light = (gb >= 0.82) & (rb >= 0.40)
+    dark = (gb <= 0.76) & (rb <= 0.34)
+    # Require a clear majority before overriding the detector.
+    if np.mean(light) >= 0.65:
+        return "lblue"
+    if np.mean(dark) >= 0.65:
+        return "dblue"
+    return None
+
+
+def yolo_detections(detector, labels, frame, tracked_label=None):
     fh, fw = frame.shape[:2]
     mw, mh = detector.input_width(), detector.input_height()
     work = frame if (fw, fh) == (mw, mh) else cv2.resize(frame, (mw, mh))
@@ -163,12 +196,14 @@ def yolo_detections(detector, labels, frame):
             continue
         score = float(obj.score)
         threshold = MATERIAL_MIN_SCORE if label in MATERIAL_LABELS else RING_MIN_SCORE
-        if score < threshold:
+        if score < (OCCLUDED_MIN_SCORE if tracked_label and label == tracked_label else threshold):
             continue
         x0 = max(0, min(fw - 1, int(round(obj.x * sx))))
         y0 = max(0, min(fh - 1, int(round(obj.y * sy))))
         x1 = max(x0 + 1, min(fw, int(round((obj.x + obj.w) * sx))))
         y1 = max(y0 + 1, min(fh, int(round((obj.y + obj.h) * sy))))
+        if label in ("lblue", "dblue"):
+            label = blue_color_from_roi(frame, x0, y0, x1, y1) or label
         result.append({
             "label": label, "score": score,
             "x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0,
@@ -344,13 +379,14 @@ def uart_send_qr(digits):
 
 
 # ===== 接收 STM32 模式命令：[66][mode][target][CHK][77] =====
+CMD_MODE_IDLE = 0x00
+CMD_MODE_RING = 0x03
 CMD_MODE_QR = 0x01         # STM32 请求扫码（原工程 main6 协议）
 _cmd_rx = bytearray()
 
 
 def uart_poll_command():
-    """轮询 STM32 的模式命令（从 UART2/B1 读），返回 mode 或 None。"""
-    global _cmd_rx
+    """Return the latest valid (mode, target) from UART2/B1, if any."""
     if _uart_rx is None:
         return None
     try:
@@ -360,19 +396,37 @@ def uart_poll_command():
     except Exception:
         return None
 
+    latest = None
     while len(_cmd_rx) >= 5:
-        if _cmd_rx[0] != FRAME_HEAD:
+        head, mode, target, checksum, tail = _cmd_rx[:5]
+        if (head != FRAME_HEAD or tail != FRAME_TAIL
+                or checksum != ((head + mode + target) & 0xFF)):
             del _cmd_rx[0]
             continue
-        if _cmd_rx[4] != FRAME_TAIL:
-            del _cmd_rx[0]
-            continue
-        frame = bytes(_cmd_rx[:5])
         del _cmd_rx[:5]
-        chk = (0x66 + frame[1] + frame[2]) & 0xFF
-        if frame[3] == chk:
-            return frame[1]
-    return None
+        if mode in (CMD_MODE_IDLE, CMD_MODE_QR, CMD_MODE_RING, RAW_TYPE, RAW_TYPE_V):
+            latest = (mode, target)
+    return latest
+
+
+def uart_flush_rx():
+    """丢弃接收缓冲中所有未处理命令。
+
+    ★ 必须清：STM32 在扫码窗口内每秒重发一次 MODE_QR，而 MaixCAM 在
+      qr_scan_loop 里不读串口，这些请求会全堆在缓冲里。扫完回到 USB 后，
+      主循环一读就拿到一堆旧 MODE_QR，又被拖回扫码模式（表现为"一直卡在扫码"）。
+    """
+    global _cmd_rx
+    if _uart_rx is None:
+        return
+    try:
+        while True:
+            d = _uart_rx.read()
+            if not d:
+                break
+    except Exception:
+        pass
+    _cmd_rx = bytearray()
 
 
 # ===== 低速扫描移动：MaixCAM 让 STM32 缓慢移动，边走边扫避开反光 =====
@@ -427,6 +481,318 @@ def uart_send_scan(vx, vy, t=SCAN_STEP_T):
 def uart_scan_stop():
     """立即停止小车移动（vx=vy=0, t=0）。"""
     return uart_send_scan(0, 0, 0)
+
+
+# ===== 原料区物料识别帧（模式2，MaixCAM -> STM32）=====
+# 帧: [66][02][FLAGS][dxH][dxL][dyH][dyL][CHK][77]  共9字节
+RAW_TYPE = 0x02
+RAW_TYPE_V = 0x0C     # 带帧间运动量的物料帧（本工程扩展，13 字节）
+RAW_FLAG_FOUND   = 0x01
+RAW_FLAG_STATIC  = 0x02
+RAW_FLAG_ALIGNED = 0x04
+RAW_FLAG_AUX_PREDICTION = 0x08
+RAW_FLAG_AUX_SINGLE = 0x10
+RAW_COLOR_SHIFT = 5
+RAW_STATUS_MASK = (1 << RAW_COLOR_SHIFT) - 1
+
+# ===== 手眼标定基准（爪心在图像中的像素坐标，640x480 归一化） =====
+# 原工程标定为 (356,237)：相机与爪子不同轴，物块中心落在这个点上时爪子正好在物块正上方。
+RAW_REF_X_640 = 367.6   # 手眼标定实测爪心（docs/handeye.json, 2026-12-13）
+RAW_REF_Y_640 = 222.7   # 同上：物料夹在爪子里时的中心
+# 当前正在追踪的颜色类别；None 表示不追踪
+# until: 安全过期时间，避免 car 走开后还在发
+_raw_watch = {"color": 0, "label": None, "until": 0.0, "aux_anchor": None, "aux_single": None,
+              "motion": False,          # True = 回 13 字节带运动量的帧
+              "last_cx": None, "last_cy": None,   # 上一帧物料中心
+              "du": 0.0, "dv": 0.0}               # 低通后的帧间位移（px/帧）
+
+
+def raw_watch_set(watch, color, motion, now):
+    label = RAW_COLOR_LABELS.get(color)
+    if label is None:
+        color = 0
+    if watch["color"] != color:
+        watch.update(aux_anchor=None, aux_single=None, last_cx=None, last_cy=None,
+                     du=0.0, dv=0.0, trusted=None, weak=None,
+                     crop_index=0, crop_at=0.0, crop_candidate=None)
+    watch.update(color=color, label=label, motion=motion,
+                 until=now + 60.0 if color else 0.0)
+
+
+def raw_aux_position(watch, detections, primary, now):
+    """Estimate the missing primary from two uniquely identifiable companions."""
+    known_labels = RAW_COLOR_LABELS.values()
+    unique = {}
+    duplicate = set()
+    for item in detections:
+        label = item["label"]
+        if label == watch["label"] or label not in known_labels or item["score"] < 0.65:
+            continue
+        if label in unique:
+            duplicate.add(label)
+        unique[label] = (item["cx"], item["cy"])
+    for label in duplicate:
+        del unique[label]
+
+    if primary is not None:
+        target = (primary["cx"], primary["cy"])
+        watch["aux_single"] = (unique, target, now) if unique else None
+        watch["aux_anchor"] = None
+        if len(unique) == 2:
+            labels = tuple(sorted(unique))
+            first, second = (unique[label] for label in labels)
+            if math.hypot(second[0] - first[0], second[1] - first[1]) >= 30.0:
+                watch["aux_anchor"] = (labels, first, second, target, now)
+        return None
+
+    anchor = watch["aux_anchor"]
+    if anchor is not None:
+        labels, first, second, target, observed_at = anchor
+        if now - observed_at < 1.9 and all(label in unique for label in labels):
+            current_first, current_second = (unique[label] for label in labels)
+            ax, ay = second[0] - first[0], second[1] - first[1]
+            bx = current_second[0] - current_first[0]
+            by = current_second[1] - current_first[1]
+            length = math.hypot(ax, ay)
+            current_length = math.hypot(bx, by)
+            if 0.85 * length <= current_length <= 1.15 * length:
+                # The companion vector gives the rotation independently of camera translation.
+                denom = length * current_length
+                cosine = (ax * bx + ay * by) / denom
+                sine = (ax * by - ay * bx) / denom
+                offset_x, offset_y = target[0] - first[0], target[1] - first[1]
+                x = current_first[0] + cosine * offset_x - sine * offset_y
+                y = current_first[1] + sine * offset_x + cosine * offset_y
+                if math.hypot(x - target[0], y - target[1]) <= 145.0:
+                    return x, y, RAW_FLAG_AUX_PREDICTION
+
+    single = watch["aux_single"]
+    if single is not None:
+        observations, target, observed_at = single
+        if now - observed_at < 0.4:
+            for label, current in unique.items():
+                if label in observations:
+                    previous = observations[label]
+                    dx, dy = current[0] - previous[0], current[1] - previous[1]
+                    if math.hypot(dx, dy) <= 40.0:
+                        return target[0] + dx, target[1] + dy, RAW_FLAG_AUX_SINGLE
+    return None
+
+
+def uart_send_raw(color, flags, dx, dy, du=0, dv=0, motion=False):
+    """发送物料识别帧给 STM32。
+
+    9 字节（原工程模式2，向后兼容）：
+        [66][02][FLAGS][XH][XL][YH][YL][CHK][77]
+    13 字节（带帧间运动量，本工程扩展）：
+        [66][0C][FLAGS][XH][XL][YH][YL][UH][UL][VH][VL][CHK][77]
+
+      FLAGS bit0=看到目标色 bit1=转盘静止 bit2=已对准
+            bit3/4=辅助预测 bit5–7=本帧对应的请求颜色（1–6）
+      dX/dY = 物块相对爪心基准的像素偏差（dX 右正, dY 下正）
+      dU/dV = 物块中心相对上一帧的位移（像素/帧，16位补码）
+              dU>0 向右移动，dV>0 向下移动
+    """
+    if _uart is None or color not in RAW_COLOR_LABELS:
+        return False
+    flags = (flags & RAW_STATUS_MASK) | (color << RAW_COLOR_SHIFT)
+    dx &= 0xFFFF
+    dy &= 0xFFFF
+    if motion:
+        du &= 0xFFFF
+        dv &= 0xFFFF
+        body = [RAW_TYPE_V, flags & 0xFF,
+                (dx >> 8) & 0xFF, dx & 0xFF,
+                (dy >> 8) & 0xFF, dy & 0xFF,
+                (du >> 8) & 0xFF, du & 0xFF,
+                (dv >> 8) & 0xFF, dv & 0xFF]
+    else:
+        body = [RAW_TYPE, flags & 0xFF,
+                (dx >> 8) & 0xFF, dx & 0xFF, (dy >> 8) & 0xFF, dy & 0xFF]
+    chk = sum(body) & 0xFF
+    frame = bytes([FRAME_HEAD] + body + [chk, FRAME_TAIL])
+    try:
+        _uart.write(frame)
+        return True
+    except Exception:
+        return False
+
+
+def uart_send_ring2(detections, width, height):
+    target = max((item for item in detections if item["label"] == "circle2"),
+                 key=lambda item: item["score"], default=None)
+    dx = dy = 0
+    if target is not None:
+        # Provincial mode 3 reference (350, 240) at 640x480.
+        # The mode 3 wire format uses half-resolution pixel offsets.
+        dx = int((target["cx"] * 640.0 / width - 350.0) / 2)
+        dy = int((target["cy"] * 480.0 / height - 240.0) / 2)
+    found = int(target is not None)
+    body = [CMD_MODE_RING, found, 2 if found else 0,
+            (dx >> 8) & 0xFF, dx & 0xFF,
+            (dy >> 8) & 0xFF, dy & 0xFF, 0, 0]
+    if _uart is not None:
+        try:
+            _uart.write(bytes([FRAME_HEAD] + body + [sum(body) & 0xFF, FRAME_TAIL]))
+        except Exception:
+            pass
+    return target
+
+
+def raw_select_target(watch, detections, now):
+    candidates = [item for item in detections if item["label"] == watch["label"]]
+    best = max(candidates, key=lambda item: item["score"], default=None)
+    if best is not None and best["score"] >= MATERIAL_MIN_SCORE:
+        watch.update(trusted=(best, now), weak=None)
+        return best
+
+    trusted = watch.get("trusted")
+    if not trusted or now - trusted[1] > OCCLUDED_MAX_AGE:
+        watch["weak"] = None
+        return None
+    prior, observed = trusted
+    radius = max(18.0, min(55.0, 0.7 * max(prior["w"], prior["h"])))
+    nearby = [item for item in candidates
+              if item["score"] >= OCCLUDED_MIN_SCORE and
+              0.12 <= item["w"] * item["h"] / (prior["w"] * prior["h"]) <= 1.5 and
+              math.hypot(item["cx"] - prior["cx"], item["cy"] - prior["cy"]) <= radius]
+    if not nearby:
+        watch["weak"] = None
+        return None
+    weak = max(nearby, key=lambda item: item["score"])
+    prev = watch.get("weak")
+    watch["weak"] = (weak["cx"], weak["cy"], now)
+    if not prev or now - prev[2] > 0.18 or math.hypot(weak["cx"] - prev[0], weak["cy"] - prev[1]) > 25:
+        return None
+    # A partial box can be biased toward the exposed edge.
+    return dict(weak, cx=round(0.65 * prior["cx"] + 0.35 * weak["cx"]),
+                cy=round(0.65 * prior["cy"] + 0.35 * weak["cy"]))
+
+
+def recover_cropped_target(detector, labels, frame, watch, now):
+    """Run one zoomed view at a time when the full image misses the target."""
+    if not watch["label"] or now > watch["until"] or now - watch.get("crop_at", 0.0) < 0.10:
+        return None
+    watch["crop_at"] = now
+    h, w = frame.shape[:2]
+    cw, ch = round(w * 0.60), round(h * 0.60)
+    index = watch.get("crop_index", 0)
+    origins = ((0.20, 0.375), (0.20, 0.31), (0.40, 0.31), (0.0, 0.31))
+    xin, yin = origins[index]
+    x0, y0 = round(w * xin), round(h * yin)
+    crop = frame[y0:y0 + ch, x0:x0 + cw]
+    candidate = None
+    for box in yolo_detections(detector, labels, crop):
+        if box["label"] != watch["label"]:
+            continue
+        if min(box["x"], box["y"], cw - box["x"] - box["w"],
+               ch - box["y"] - box["h"]) < 4:
+            continue
+        box = dict(box, x=box["x"] + x0, y=box["y"] + y0,
+                   cx=box["cx"] + x0, cy=box["cy"] + y0)
+        # Require surrounding neutral turntable pixels to reject the red table edge.
+        pad = max(12, round(0.35 * max(box["w"], box["h"])))
+        outer = frame[max(0, box["y"] - pad):box["y"] + box["h"] + pad:3,
+                      max(0, box["x"] - pad):box["x"] + box["w"] + pad:3]
+        levels = outer.astype(np.int16)
+        neutral = (np.min(levels, axis=2) > 112) & (np.ptp(levels, axis=2) < 35)
+        if np.mean(neutral) < 0.20:
+            continue
+        if candidate is None or box["score"] > candidate["score"]:
+            candidate = box
+    if candidate is None:
+        watch.update(crop_index=(index + 1) % len(origins), crop_candidate=None)
+        return None
+    prev = watch.get("crop_candidate")
+    watch["crop_candidate"] = (candidate["cx"], candidate["cy"], now)
+    if prev and now - prev[2] <= 0.35 and math.hypot(candidate["cx"] - prev[0], candidate["cy"] - prev[1]) <= 30:
+        return candidate
+    return None
+
+
+def raw_watch_send(watch, detections, width, height, now):
+    if not watch["color"] or now > watch["until"]:
+        return None
+    rx = RAW_REF_X_640 * width / 640.0
+    ry = RAW_REF_Y_640 * height / 480.0
+    color, motion = watch["color"], watch["motion"]
+    best = raw_select_target(watch, detections, now)
+    aux = raw_aux_position(watch, detections,
+                           best if best and best["score"] >= MATERIAL_MIN_SCORE else None, now)
+    if best is None:
+        watch.update(last_cx=None, last_cy=None, du=0.0, dv=0.0)
+        if aux is not None and motion:
+            x, y, flags = aux
+            uart_send_raw(color, flags, int(round(x - rx)), int(round(y - ry)),
+                          motion=True)
+        else:
+            uart_send_raw(color, 0, 0, 0, motion=motion)
+        return None
+
+    dx, dy = int(round(best["cx"] - rx)), int(round(best["cy"] - ry))
+    flags = RAW_FLAG_FOUND | RAW_FLAG_STATIC
+    if best["score"] >= MATERIAL_MIN_SCORE and abs(dx) <= 4 and abs(dy) <= 4:
+        flags |= RAW_FLAG_ALIGNED
+    du = dv = 0.0
+    if watch["last_cx"] is not None:
+        du = 0.6 * (best["cx"] - watch["last_cx"]) + 0.4 * watch["du"]
+        dv = 0.6 * (best["cy"] - watch["last_cy"]) + 0.4 * watch["dv"]
+    watch.update(last_cx=best["cx"], last_cy=best["cy"], du=du, dv=dv)
+    uart_send_raw(color, flags, dx, dy, int(round(du)), int(round(dv)), motion=motion)
+    return best
+
+
+# ===== 仿真主循环（车不上电时台架联调）=====
+# 不打开相机，直接对 STM32 的命令给出合成响应：
+#   MODE_QR(0x01)      -> 1.5 秒后回任务码 156+123+516+231
+#   VIS_RAW(0x02)      -> 回一串模式2帧，偏差从大到小收敛到 0
+SIM_MODE = False
+SIM_TASK_CODE = [1, 5, 6, 1, 2, 3, 5, 1, 6, 2, 3, 1]
+
+
+def sim_loop():
+    """仿真：不开相机，用合成数据响应 STM32。"""
+    print("=" * 56)
+    print("*** MaixCAM2 仿真模式：不打开相机，合成数据响应 STM32 ***")
+    print("    扫码请求 -> 回任务码 156+123+516+231")
+    print("    模式2请求 -> 回偏差收敛的模式2帧")
+    print("=" * 56)
+
+    active = None
+    frame_index = 0
+    while not app.need_exit():
+        command = uart_poll_command()
+        if command is not None:
+            mode, color = command
+            if mode == CMD_MODE_QR:
+                active = None
+                print("[SIM] 收到扫码请求 -> 1.5s 后回任务码")
+                pytime.sleep(1.5)
+                for _ in range(5):
+                    uart_send_qr(SIM_TASK_CODE)
+                    pytime.sleep(0.06)
+                print("[SIM] 任务码已回传: 156+123+516+231")
+            elif mode in (RAW_TYPE, RAW_TYPE_V) and color in RAW_COLOR_LABELS:
+                if active is None or active[1] != color:
+                    frame_index = 0
+                    print("[SIM] 收到原料区识别请求 color=%d" % color)
+                active = command
+            else:
+                active = None
+
+        if active is not None:
+            mode, color = active
+            dx = int(18 * (1.0 - frame_index / 8.0)) if frame_index < 8 else 0
+            dy = int(-10 * (1.0 - frame_index / 8.0)) if frame_index < 8 else 0
+            flags = RAW_FLAG_FOUND
+            if frame_index >= 3:
+                flags |= RAW_FLAG_STATIC
+            if abs(dx) <= 4 and abs(dy) <= 4:
+                flags |= RAW_FLAG_ALIGNED
+            uart_send_raw(color, flags, dx, dy, motion=mode == RAW_TYPE_V)
+            frame_index = min(frame_index + 1, 8)
+
+        pytime.sleep(0.04)
 
 
 def uart_scan_reset(dx, dy, chunk=100):
@@ -1166,10 +1532,8 @@ def main():
 
         # ===== 自动扫码流程参数 =====
         # 流程：上电 → 先正常识别物料 AUTO_QR_DELAY_S 秒 → 切扫码
-        #       → 扫到码投屏并保持 AUTO_QR_HOLD_S 秒 → 回识别物料模式
         AUTO_QR_ENABLE = False      # 关闭定时自动扫码，改为 STM32 命令驱动（原工程流程）
         AUTO_QR_DELAY_S = 10        # 上电后先识别物料多久，再开始扫码
-        AUTO_QR_HOLD_S = 10         # 扫到码后停留多久再回识别模式
         auto_qr_deadline = (pytime.monotonic() + AUTO_QR_DELAY_S) if AUTO_QR_ENABLE else None
         auto_qr_done = not AUTO_QR_ENABLE
         if AUTO_QR_ENABLE:
@@ -1181,7 +1545,6 @@ def main():
         fps_last = pytime.monotonic()
         frame_count = 0
         stream_tick = 0
-        raw_tick = 0
         fails = 0
         # 等待摄像头时的占位画面（避免黑屏）；display 不可用时跳过
         idle = None
@@ -1192,13 +1555,36 @@ def main():
             except Exception:
                 idle = None
 
+        # ★ 仿真模式：车不上电时不开相机，直接用合成数据响应 STM32
+        if SIM_MODE:
+            sim_loop()
+            return
+
+        ring_watch = False
         while not app.need_exit():
             # ---- 轮询 STM32 模式命令（原工程流程：STM32 走到扫码点发 MODE_QR）----
-            _cmd = uart_poll_command()
-            if _cmd == CMD_MODE_QR:
-                print("[UART] 收到 STM32 扫码请求 (MODE_QR)")
-                _QR_REQUEST["flag"] = True
-                _QR_REQUEST["auto"] = True
+            command = uart_poll_command()
+            if command is not None:
+                mode, color = command
+                ring_watch = mode == CMD_MODE_RING
+                if mode == CMD_MODE_QR:
+                    print("[UART] 收到 STM32 扫码请求 (MODE_QR)")
+                    _QR_REQUEST["flag"] = True
+                    _QR_REQUEST["auto"] = True
+                elif mode in (RAW_TYPE, RAW_TYPE_V):
+                    motion = mode == RAW_TYPE_V
+                    label = RAW_COLOR_LABELS.get(color)
+                    if label is None:
+                        print("[RAW] 非法颜色编号 %d，停止旧颜色追踪" % color)
+                    elif _raw_watch["color"] != color or _raw_watch["motion"] != motion:
+                        print("[RAW] 开始追踪颜色 %d (%s) 运动量=%d" % (color, label, motion))
+                    raw_watch_set(_raw_watch, color, motion, pytime.monotonic())
+                elif mode == CMD_MODE_IDLE:
+                    if _raw_watch["color"]:
+                        print("[RAW] 收到 IDLE，停止物料追踪")
+                    raw_watch_set(_raw_watch, 0, False, pytime.monotonic())
+                elif ring_watch:
+                    raw_watch_set(_raw_watch, 0, False, pytime.monotonic())
 
             # ---- 自动扫码：到点触发（前 AUTO_QR_DELAY_S 秒仍是识别物料模式）----
             if (not auto_qr_done) and auto_qr_deadline is not None:
@@ -1210,8 +1596,9 @@ def main():
 
             # ---- 扫码请求（按键 或 自动触发）----
             if _QR_REQUEST["flag"]:
+                ring_watch = False
+                raw_watch_set(_raw_watch, 0, False, pytime.monotonic())
                 _QR_REQUEST["flag"] = False
-                is_auto = _QR_REQUEST.get("auto", False)
                 _QR_REQUEST["auto"] = False
                 print("[扫码] 释放USB摄像头，切换板载相机 ...")
                 if cap is not None:
@@ -1244,30 +1631,13 @@ def main():
                     light_off()   # 扫码结束，关闭补光灯省电
                     if digits:
                         print("      任务码: %s" % "".join(map(str, digits)))
-                        if is_auto:
-                            # 保持 AUTO_QR_HOLD_S 秒，持续重发确保串口屏收到
-                            print("[自动扫码] 保持显示 %d 秒 ..." % AUTO_QR_HOLD_S)
-                            hold_end = pytime.monotonic() + AUTO_QR_HOLD_S
-                            while pytime.monotonic() < hold_end and not app.need_exit():
-                                uart_send_qr(digits)
-                                if disp is not None:
-                                    try:
-                                        tip = image.Image(disp.width(), disp.height(),
-                                                          image.Format.FMT_RGB888,
-                                                          bg=image.COLOR_BLACK)
-                                        tip.draw_string(20, 40, "TASK CODE",
-                                                        image.COLOR_GREEN, scale=1.6)
-                                        tip.draw_string(20, 90, "".join(map(str, digits)),
-                                                        image.COLOR_GREEN, scale=2.0)
-                                        left = int(hold_end - pytime.monotonic())
-                                        tip.draw_string(20, 150, "back in %d s" % max(0, left),
-                                                        image.COLOR_WHITE, scale=1.2)
-                                        disp.show(tip)
-                                    except Exception:
-                                        pass
-                                pytime.sleep(0.5)
                     else:
                         print("      未识别到有效二维码")
+                    # ★ 清掉扫码期间积压的 STM32 命令，避免回 USB 后又被旧
+                    #   MODE_QR 拖回扫码；同时清标志，保证下一次请求一定能重新进入。
+                    uart_flush_rx()
+                    _QR_REQUEST["flag"] = False
+                    _QR_REQUEST["auto"] = False
                     print("[扫码] 恢复USB摄像头，回到识别模式 ...")
                 continue
 
@@ -1296,39 +1666,37 @@ def main():
             fails = 0
 
             # YOLO 逐帧推理 + 按原工程逻辑画框、坐标
-            detections = yolo_detections(detector, labels, frame)
+            detections = yolo_detections(detector, labels, frame, _raw_watch["label"])
+
+            if any(item["label"] == _raw_watch["label"] and
+                   item["score"] >= MATERIAL_MIN_SCORE for item in detections):
+                _raw_watch["crop_candidate"] = None
+            else:
+                recovered = recover_cropped_target(detector, labels, frame, _raw_watch,
+                                                   pytime.monotonic())
+                if recovered is not None:
+                    detections.append(recovered)
+            frame_height, frame_width = frame.shape[:2]
+            if ring_watch:
+                selected = uart_send_ring2(detections, frame_width, frame_height)
+            else:
+                selected = raw_watch_send(_raw_watch, detections, frame_width, frame_height,
+                                          pytime.monotonic())
+
             show = frame.copy()
             for item in detections:
-                draw_detection(show, item)
-
-            # 诊断：每秒输出一次原始检测（含低分），用于排查"识别不出"
-            raw_tick += 1
-            if raw_tick % 30 == 0:
-                try:
-                    mw2, mh2 = detector.input_width(), detector.input_height()
-                    rgb2 = cv2.cvtColor(cv2.resize(frame, (mw2, mh2)), cv2.COLOR_BGR2RGB)
-                    mi2 = image.cv2image(rgb2, bgr=False)
-                    raws = detector.detect(mi2, conf_th=0.05, iou_th=YOLO_IOU)
-                    if raws:
-                        print("  [RAW] " + " | ".join(
-                            "%s:%.2f" % (labels[int(o.class_id)], float(o.score))
-                            for o in raws[:8]))
-                    else:
-                        print("  [RAW] 无任何检测")
-                except Exception:
-                    pass
+                if item["score"] >= MATERIAL_MIN_SCORE or item["label"] not in MATERIAL_LABELS:
+                    draw_detection(show, item, selected=item is selected)
+            if selected and selected["score"] < MATERIAL_MIN_SCORE:
+                draw_detection(show, selected, selected=True)
 
             frame_count += 1
             now = pytime.monotonic()
-            if now - fps_last >= 1.0:
+            if now - fps_last >= 5.0:
                 fps = frame_count / (now - fps_last)
                 frame_count = 0
                 fps_last = now
                 print("FPS:%.1f DET:%d" % (fps, len(detections)))
-                # 打印每个目标的类别、置信度、中心坐标，供上位机/串口使用
-                for item in detections:
-                    print("  %s %.2f (%d,%d)" % (
-                        item["label"], item["score"], item["cx"], item["cy"]))
 
             # 本地屏幕显示带识别框的画面（容错）
             if disp is not None:

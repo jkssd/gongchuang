@@ -17,5 +17,6 @@ extern volatile uint8_t app_dbg_transfer_ring_reply;
 
 /* The caller owns the vision and tower UARTs, with the chassis parked. */
 uint8_t APP_StationaryTransfer_Run(const uint8_t colors[3], const uint8_t rings[3]);
+uint8_t APP_StationaryPickup_Run(const uint8_t colors[3], const uint8_t rings[3]);
 
 #endif

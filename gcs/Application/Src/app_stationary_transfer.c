@@ -41,7 +41,7 @@ static const transfer_pose_t rings_pose[3] = {
 
 volatile uint8_t app_dbg_transfer_cycle, app_dbg_transfer_step;
 /* 1..3 axis, 4 no target, 5 correction limit, 6 claw, 7 UART,
-   8 alignment timeout, 9 wrong ring, 10 tray PWM, 11 initial pose read. */
+   8 alignment timeout, 10 tray PWM, 11 initial pose read. */
 volatile uint8_t app_dbg_transfer_fault;
 volatile float app_dbg_transfer_axis_target, app_dbg_transfer_axis_actual;
 volatile float app_dbg_transfer_lift_target;
@@ -144,8 +144,8 @@ static uint8_t align_at_height(const transfer_pose_t *nominal, uint8_t target,
     uint8_t ring_count = 0U, ring_next = 0U, outside = 0U;
     uint32_t started = HAL_GetTick();
     uint32_t request = started - 500U;
-    uint32_t wrong_ring_since = started, last_found = started;
-    uint8_t wrong_ring_frames = 0U, search_step = 0U;
+    uint32_t last_found = started;
+    uint8_t search_step = 0U;
 
     if (!placing) BSP_VISION_ExpectRawColor(target);
     app_dbg_transfer_vision_target = target;
@@ -158,30 +158,20 @@ static uint8_t align_at_height(const transfer_pose_t *nominal, uint8_t target,
         const uint32_t now = HAL_GetTick();
         if (now - request >= 500U)
         {
-            if (placing) BSP_VISION_RequestRing(target);
+            /* 放料：只对中离手眼标定中心最近的圆环，不再要求圆环编号。 */
+            if (placing) BSP_VISION_RequestRingNearest();
             else BSP_VISION_RawWatchV(target);
             request = now;
         }
         BSP_VISION_Poll();
         const uint32_t sampled_at = HAL_GetTick();
         const uint8_t fresh = placing ? vision_ring_new : vision_raw_new;
-        const uint8_t found = placing ? vision_ring_found && vision_ring_id == target : vision_raw_found;
+        const uint8_t found = placing ? vision_ring_found : vision_raw_found;
         const uint32_t rx = placing ? vision_ring_rx_ms : vision_raw_rx_ms;
         vision_ring_new = vision_raw_new = 0U;
         if (placing && fresh)
         {
             app_dbg_transfer_ring_reply = vision_ring_id;
-            if (vision_ring_id != 0U && vision_ring_id != target)
-            {
-                if (wrong_ring_frames == 0U) wrong_ring_since = now;
-                if (wrong_ring_frames < 3U) wrong_ring_frames++;
-                if (wrong_ring_frames >= 3U && now - wrong_ring_since >= 1000U)
-                {
-                    app_dbg_transfer_fault = 9U;
-                    return 0U;
-                }
-            }
-            else wrong_ring_frames = 0U;
         }
         if (retain_pick_history && sampled_at - last_found >= TRANSFER_PICK_HISTORY_MS)
             stable = ring_count = ring_next = outside = 0U;
@@ -318,6 +308,62 @@ static transfer_pose_t ring_approach(uint8_t ring)
     return pose;
 }
 
+static uint8_t pick_material(uint8_t color, uint8_t retain_history, uint32_t tray_started)
+{
+    if (!move_lift(0.0f) || !move_planar(pick.d, pick.q)) return 0U;
+    wait_tray(tray_started);
+    app_dbg_transfer_lift_target = pick.s;
+    if (!move_lift(pick.s)) return 0U;
+    osDelay(TRANSFER_SETTLE_MS);
+    BSP_VISION_Poll();
+    if (!align_at_height(&pick, color, 0U, retain_history)) return 0U;
+#if APP_TRANSFER_CLAW_ENABLE
+    claw_start_close();
+    osDelay(400U);
+    if (!claw_close_confirmed())
+    {
+        app_dbg_transfer_fault = 6U;
+        return 0U;
+    }
+#endif
+    return move_lift(0.0f);
+}
+
+uint8_t APP_StationaryPickup_Run(const uint8_t colors[3], const uint8_t rings[3])
+{
+    app_dbg_transfer_fault = 0U;
+    for (uint8_t i = 0U; i < 3U; ++i)
+    {
+        if (colors[i] < 1U || colors[i] > 6U || rings[i] < 1U || rings[i] > 3U)
+            return 0U;
+    }
+    for (uint8_t i = 0U; i < 3U; ++i)
+    {
+        app_dbg_transfer_cycle = i + 1U;
+        app_dbg_transfer_step = 1U;
+        if (!move_lift(0.0f) || !select_tray(rings[i])) goto failed;
+        if (!pick_material(colors[i], i == 2U, HAL_GetTick())) goto failed;
+        app_dbg_transfer_step = 6U;
+        if (!tower_place_turn_and_retract())
+        {
+            app_dbg_transfer_fault = 7U;
+            goto failed;
+        }
+        if (!move_lift(-TL_PLACE_LIFT_DEG)) goto failed;
+#if APP_TRANSFER_CLAW_ENABLE
+        claw_release_small();
+        osDelay(400U);
+#endif
+        if (!move_lift(0.0f)) goto failed;
+    }
+    app_dbg_transfer_step = 3U;
+    return 1U;
+
+failed:
+    tower_lite_stop();
+    return 0U;
+}
+
 uint8_t APP_StationaryTransfer_Run(const uint8_t colors[3], const uint8_t rings[3])
 {
     app_dbg_transfer_fault = 0U;
@@ -343,23 +389,7 @@ uint8_t APP_StationaryTransfer_Run(const uint8_t colors[3], const uint8_t rings[
     {
         app_dbg_transfer_cycle = i + 1U;
         app_dbg_transfer_step = 1U;
-        if (!move_lift(0.0f) || !move_planar(pick.d, pick.q)) goto failed;
-        wait_tray(tray_started);
-        app_dbg_transfer_lift_target = pick.s;
-        if (!move_lift(pick.s)) goto failed;
-        osDelay(TRANSFER_SETTLE_MS);
-        BSP_VISION_Poll();
-        if (!align_at_height(&pick, colors[i], 0U, i == 2U)) goto failed;
-#if APP_TRANSFER_CLAW_ENABLE
-        claw_start_close();
-        osDelay(400U);
-        if (!claw_close_confirmed())
-        {
-            app_dbg_transfer_fault = 6U;
-            goto failed;
-        }
-#endif
-        if (!move_lift(0.0f)) goto failed;
+        if (!pick_material(colors[i], i == 2U, tray_started)) goto failed;
         if (i + 1U < 3U)
         {
             if (!select_tray(rings[i + 1U])) goto failed;
@@ -369,12 +399,12 @@ uint8_t APP_StationaryTransfer_Run(const uint8_t colors[3], const uint8_t rings[
         app_dbg_transfer_step = 2U;
         const transfer_pose_t place = ring_approach(rings[i]);
         if (!move_planar(place.d, place.q)) goto failed;
-        osDelay(TRANSFER_SETTLE_MS);
-        BSP_VISION_Poll();
-        const transfer_pose_t scan = {place.d, 0.0f, place.q};
-        if (!align_at_height(&scan, rings[i], 1U, 0U)) goto failed;
         app_dbg_transfer_lift_target = place.s;
         if (!move_lift(place.s)) goto failed;
+        osDelay(TRANSFER_SETTLE_MS);
+        BSP_VISION_Poll();
+        if (!align_at_height(&place, rings[i], 1U, 0U))
+            goto failed;
 #if APP_TRANSFER_CLAW_ENABLE
         claw_release_small();
         osDelay(400U);

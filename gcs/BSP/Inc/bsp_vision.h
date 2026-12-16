@@ -53,6 +53,8 @@ void BSP_VISION_Poll(void);
 void BSP_VISION_RequestQR(void);
 void BSP_VISION_RequestRing2(void);
 void BSP_VISION_RequestRing(uint8_t ring);
+/* 放料对中：请求 MaixCAM 选最靠近手眼标定中心的圆环（不区分 circle1/2/3） */
+void BSP_VISION_RequestRingNearest(void);
 extern uint8_t vision_ring_new, vision_ring_found;
 extern uint8_t vision_ring_id;
 extern uint8_t vision_ring_yaw_valid;

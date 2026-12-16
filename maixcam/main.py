@@ -407,6 +407,7 @@ def uart_send_qr(digits):
 # ===== 接收 STM32 模式命令：[66][mode][target][CHK][77] =====
 CMD_MODE_IDLE = 0x00
 CMD_MODE_RING = 0x03
+CMD_MODE_RING_NEAREST = 0x04  # 放料对中：取最靠近手眼标定中心的圆环（不限 circle1/2/3）
 CMD_MODE_QR = 0x01         # STM32 请求扫码（原工程 main6 协议）
 _cmd_rx = bytearray()
 
@@ -430,7 +431,8 @@ def uart_poll_command():
             del _cmd_rx[0]
             continue
         del _cmd_rx[:5]
-        if mode in (CMD_MODE_IDLE, CMD_MODE_QR, CMD_MODE_RING, RAW_TYPE, RAW_TYPE_V):
+        if mode in (CMD_MODE_IDLE, CMD_MODE_QR, CMD_MODE_RING, CMD_MODE_RING_NEAREST,
+                    RAW_TYPE, RAW_TYPE_V):
             latest = (mode, target)
     return latest
 
@@ -462,13 +464,12 @@ SCAN_TYPE = 0x0B          # MaixCAM -> STM32 低速扫描移动指令
 #   t     = uint8 时长，0.1秒单位（20=2秒）
 
 # 扫描方向：车体平移，不改变航向。
-# 顺序设计成"先前后、再左右"，四个方向都覆盖，保证前后左右都会移动：
-#   前进 → 后退回原位 → 左移 → 右移回原位 → …… 循环
-SCAN_DIRS = [
-    (+30, 0),    # 前进（车头方向）
-    (-30, 0),    # 后退
-    (0, +30),    # 左移
-    (0, -30),    # 右移
+# 前进 → 左移 → 后退 → 右移回起点。标称长边 78 mm、短边 48 mm。
+SCAN_RECTANGLE = [
+    (+30, 0, 26),
+    (0, +30, 16),
+    (-30, 0, 26),
+    (0, -30, 16),
 ]
 SCAN_STEP_T = 20         # 每步移动时长（0.1s单位）= 2秒
 RESET_TYPE = 0x0D        # 复位指令：回到扫描起点
@@ -678,6 +679,33 @@ def uart_send_ring(detections, width, height, ring):
     body = [CMD_MODE_RING, flags, ring if found else 0,
             (dx >> 8) & 0xFF, dx & 0xFF,
             (dy >> 8) & 0xFF, dy & 0xFF, (angle >> 8) & 0xFF, angle & 0xFF]
+    if _uart is not None:
+        try:
+            _uart.write(bytes([FRAME_HEAD] + body + [sum(body) & 0xFF, FRAME_TAIL]))
+        except Exception:
+            pass
+    return target
+
+
+def uart_send_ring_nearest(detections, width, height):
+    """放料对中：在 circle1/2/3 中取圆心最靠近手眼标定基准的那个，不按编号挑选。"""
+    target = min(
+        (item for item in detections if item["label"] in RING_LABELS),
+        key=lambda item: (
+            (item["cx"] * 640.0 / width - RAW_REF_X_640) ** 2 +
+            (item["cy"] * 480.0 / height - RAW_REF_Y_640) ** 2,
+            -item["score"]),
+        default=None)
+    dx = dy = 0
+    ring_id = 0
+    if target is not None:
+        ring_id = RING_LABELS.index(target["label"]) + 1
+        dx = round((target["cx"] * 640.0 / width - RAW_REF_X_640) / 2)
+        dy = round((target["cy"] * 480.0 / height - RAW_REF_Y_640) / 2)
+    flags = int(target is not None)
+    body = [CMD_MODE_RING_NEAREST, flags, ring_id,
+            (dx >> 8) & 0xFF, dx & 0xFF,
+            (dy >> 8) & 0xFF, dy & 0xFF, 0, 0]
     if _uart is not None:
         try:
             _uart.write(bytes([FRAME_HEAD] + body + [sum(body) & 0xFF, FRAME_TAIL]))
@@ -1365,13 +1393,13 @@ def qr_scan_loop(cam_qr, disp, stream, on_result=None, timeout_s=60,
                 if (now - still_start) >= still_s:
                     scan_phase = 1
                     move_end = now          # 立即开始第一段移动
-                    print("      [扫描] 静止扫描无果，开始前后左右平移往复")
+                    print("      [扫描] 静止扫描无果，开始矩形平移")
             else:
                 # 上一段移动已结束 → 立即发下一段（不停顿）
                 if now >= move_end:
-                    vx, vy = SCAN_DIRS[scan_step % len(SCAN_DIRS)]
-                    uart_send_scan(vx, vy, SCAN_STEP_T)
-                    seg = SCAN_STEP_T * 0.1
+                    vx, vy, duration = SCAN_RECTANGLE[scan_step % len(SCAN_RECTANGLE)]
+                    uart_send_scan(vx, vy, duration)
+                    seg = duration * 0.1
                     if vx > 0:
                         dir_txt = "前进"
                     elif vx < 0:
@@ -1381,7 +1409,7 @@ def qr_scan_loop(cam_qr, disp, stream, on_result=None, timeout_s=60,
                     else:
                         dir_txt = "右移"
                     print("      [扫描] %s %dmm/s×%dms（移动中持续扫码）"
-                          % (dir_txt, max(abs(vx), abs(vy)), SCAN_STEP_T * 100))
+                          % (dir_txt, max(abs(vx), abs(vy)), duration * 100))
                     scan_step += 1
                     # 本段移动时长结束后立即进入下一段
                     move_end = now + seg
@@ -1608,12 +1636,18 @@ def main():
             return
 
         ring_watch = 0
+        ring_nearest = False
         while not app.need_exit():
             # ---- 轮询 STM32 模式命令（原工程流程：STM32 走到扫码点发 MODE_QR）----
             command = uart_poll_command()
             if command is not None:
                 mode, color = command
-                ring_watch = (color or 2) if mode == CMD_MODE_RING and 0 <= color <= 3 else 0
+                if mode == CMD_MODE_RING_NEAREST:
+                    ring_watch = 1
+                    ring_nearest = True
+                else:
+                    ring_watch = (color or 2) if mode == CMD_MODE_RING and 0 <= color <= 3 else 0
+                    ring_nearest = False
                 if mode == CMD_MODE_QR:
                     print("[UART] 收到 STM32 扫码请求 (MODE_QR)")
                     _QR_REQUEST["flag"] = True
@@ -1647,6 +1681,7 @@ def main():
             # ---- 扫码请求（STM32 或定时触发）----
             if _QR_REQUEST["flag"]:
                 ring_watch = 0
+                ring_nearest = False
                 raw_watch_set(_raw_watch, 0, False, pytime.monotonic())
                 _QR_REQUEST["flag"] = False
                 _QR_REQUEST["auto"] = False
@@ -1716,7 +1751,8 @@ def main():
             fails = 0
 
             # YOLO 逐帧推理 + 按原工程逻辑画框、坐标
-            tracked_label = RING_LABELS[ring_watch - 1] if ring_watch in (1, 3) else _raw_watch["label"]
+            tracked_label = None if ring_nearest else (
+                RING_LABELS[ring_watch - 1] if ring_watch in (1, 3) else _raw_watch["label"])
             detections = yolo_detections(detector, labels, frame, tracked_label)
 
             if any(item["label"] == _raw_watch["label"] and
@@ -1729,7 +1765,10 @@ def main():
                     detections.append(recovered)
             frame_height, frame_width = frame.shape[:2]
             if ring_watch:
-                selected = uart_send_ring(detections, frame_width, frame_height, ring_watch)
+                if ring_nearest:
+                    selected = uart_send_ring_nearest(detections, frame_width, frame_height)
+                else:
+                    selected = uart_send_ring(detections, frame_width, frame_height, ring_watch)
             else:
                 selected = raw_watch_send(_raw_watch, detections, frame_width, frame_height,
                                           pytime.monotonic())

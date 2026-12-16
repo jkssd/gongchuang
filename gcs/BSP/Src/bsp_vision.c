@@ -9,6 +9,7 @@
 #define VIS_TAIL   0x77
 #define VIS_QR     0x09
 #define VIS_RING   0x03
+#define VIS_RING_NEAREST 0x04  /* 放料对中：最靠近标定中心的圆环，不限编号 */
 #define VIS_RING_LEN 12
 /* [66][02][FLAGS][dXH][dXL][dYH][dYL][CHK][77] 共9字节。
    FLAGS bit0=找到目标，bit1=静止，bit2=已对准，bit5~7=当前识别颜色。
@@ -33,6 +34,7 @@ uint8_t vision_ring_yaw_valid;
 uint8_t vision_ring_all_visible;
 int16_t vision_ring_yaw_tenths;
 static uint8_t requested_ring = 2U;
+static uint8_t requested_ring_mode = VIS_RING;
 int16_t vision_ring_dx, vision_ring_dy;
 uint32_t vision_ring_rx_ms;
 /* 任务码四组（拆分顺序见 bsp_vision.h 注释） */
@@ -94,7 +96,7 @@ static uint8_t  frame_len_done = 0;
 
 static uint8_t type_to_len(uint8_t t)
 {
-    if (t == VIS_RING) return VIS_RING_LEN;
+    if (t == VIS_RING || t == VIS_RING_NEAREST) return VIS_RING_LEN;
     if (t == VIS_QR || t == VIS_QR_ALT) return VIS_QR_LEN;
     if (t == VIS_SCAN || t == VIS_RESET) return VIS_SCAN_LEN;
     if (t == VIS_RAW)  return VIS_RAW_LEN;
@@ -322,11 +324,15 @@ void BSP_VISION_Poll(void)
             }
         }
     }
-    else if (frame[1] == VIS_RING && n == VIS_RING_LEN)
+    else if ((frame[1] == VIS_RING || frame[1] == VIS_RING_NEAREST) && n == VIS_RING_LEN)
     {
+        if (frame[1] != requested_ring_mode) return;
         vision_ring_rx_ms = rx_ms;
         vision_ring_id = frame[3];
-        vision_ring_found = (frame[2] & 0x01U) && vision_ring_id == requested_ring;
+        vision_ring_found = (frame[2] & 0x01U) &&
+                            ((frame[1] == VIS_RING_NEAREST)
+                                 ? (vision_ring_id >= 1U && vision_ring_id <= 3U)
+                                 : (vision_ring_id == requested_ring));
         vision_ring_yaw_valid = vision_ring_found && (frame[2] & 0x02U);
         vision_ring_all_visible = vision_ring_found && (frame[2] & 0x04U);
         vision_ring_yaw_tenths = (int16_t)(((uint16_t)frame[8] << 8) | frame[9]);
@@ -430,7 +436,15 @@ void BSP_VISION_RequestRing(uint8_t ring)
 {
     if (ring < 1U || ring > 3U) return;
     requested_ring = ring;
+    requested_ring_mode = VIS_RING;
     (void)vision_send_cmd(VIS_RING, ring);
+}
+
+void BSP_VISION_RequestRingNearest(void)
+{
+    /* 放料对中：圆环编号不再参与选择，视觉取最靠近爪心标定点的圆心。 */
+    requested_ring_mode = VIS_RING_NEAREST;
+    (void)vision_send_cmd(VIS_RING_NEAREST, 0x00U);
 }
 
 /* 请求 MaixCAM 识别原料区指定颜色物料：[66][02][color][CHK][77]
@@ -465,6 +479,7 @@ uint8_t BSP_VISION_HasUV(void)
 
 void BSP_VISION_Idle(void)
 {
+    requested_ring_mode = 0U;
     /* 模式 0 = 空闲，对应原工程 visual_idle()；扫完必须发，否则 MaixCAM 一直扫 */
     vision_send_cmd(0x00, 0x00);
     BSP_VISION_ExpectRawColor(0U);

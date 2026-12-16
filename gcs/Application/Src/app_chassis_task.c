@@ -78,14 +78,15 @@
 #define APP_HOLD_FRAMES       5U
 #define APP_HOLD_CHECK_MS   900U
 #define APP_GRAB_DRY_RUN     1U   /* Stage 3 bench test with the claw servo unpowered. */
-#define APP_STAGE4_HOME_ONLY   0  /* 1: startup calibration only */
-#define APP_FOLLOW_TEST       0  /* 1: stage 3 dynamic grasp test */
-#define APP_STAGE4_RING_TEST  1
+#define APP_STAGE2_TEST         0  /* 第一批原料抓取 */
+#define APP_STAGE3_TEST         0  /* 原料区动态抓取测试 */
+#define APP_STAGE4_TEST         0
+#define APP_STAGE5_TEST         0  /* 第二批原料抓取 */
 
-#if (APP_FOLLOW_TEST + APP_STAGE4_HOME_ONLY + APP_STAGE4_RING_TEST + APP_HE_CAL_MODE) > 1
+#if (APP_STAGE3_TEST + APP_STAGE2_TEST + APP_STAGE4_TEST + APP_STAGE5_TEST + APP_HE_CAL_MODE) > 1
 #error Select only one startup test mode
 #endif
-#if APP_STAGE4_RING_TEST && APP_STAGE4_TRANSFER_ENABLE && APP_TOWER_MANUAL_MEASURE
+#if APP_STAGE4_TEST && APP_STAGE4_TRANSFER_ENABLE && APP_TOWER_MANUAL_MEASURE
 #error Select either stationary transfer or tower manual measurement
 #endif
 #define APP_FOLLOW_TIMEOUT_MS 0U        /* 0 = 一直跟随（上电即持续跟随，不退出） */
@@ -491,170 +492,9 @@ static uint8_t app_run_grab_cycles(const uint8_t colors[3], const uint8_t rings[
     return app_dbg_grab_cycles == APP_GRAB_CYCLE_COUNT;
 }
 
-#if APP_STAGE4_RING_TEST
-#define STAGE4_TOL_PX       5.0f
-#define STAGE4_FRAME_MS     350U
-#define STAGE4_TIMEOUT_MS   45000U
-#define STAGE4_STALL_MS     8000U
-#define STAGE4_SETTLE_MS    160U
-#define STAGE4_MAX_SPEED    100.0f
-#define STAGE4_HEAD_DEG     START_HEAD_DEG
-#define STAGE4_HEAD_TOL_RAD 0.04363f /* 2.5 degrees */
-#define STAGE4_HEAD_MAX_W   0.35f
-#define STAGE4_RING_LINE_REF_TENTHS 0 /* Provincial ring line reference. */
-
-/* 1 vision loss, 2 IMU, 3 stall, 4 time, 5 no yaw reference, 6 push position. */
-volatile uint8_t app_dbg_stage4_fault;
-volatile float app_dbg_stage4_heading, app_dbg_stage4_x, app_dbg_stage4_y;
-
-static float stage4_wrap(float angle)
-{
-    return atan2f(sinf(angle), cosf(angle));
-}
-
-static uint8_t app_stage4_align_ring(void)
-{
-    uint8_t stable = 0U, movement = 0U, angle_samples = 0U;
-    uint8_t heading_locked = 0U;
-    uint32_t start = HAL_GetTick();
-    uint32_t requested = start - 500U;
-    uint32_t stopped_at = start, last_target = start, last_progress = start;
-    uint32_t last_gyro = start;
-    float best_error = INFINITY;
-    float yaw_target = STAGE4_HEAD_DEG * (3.14159265f / 180.0f);
-    float candidate_yaw = yaw_target;
-
-    app_dbg_stage4_fault = 0U;
-    app_grab_vision_owned = 1U;
-    vision_ring_new = vision_ring_found = vision_ring_yaw_valid = vision_ring_all_visible = 0U;
-    while (HAL_GetTick() - start < STAGE4_TIMEOUT_MS)
-    {
-        uint32_t now = HAL_GetTick();
-        if (now - requested >= 500U)
-        {
-            BSP_VISION_RequestRing2();
-            requested = now;
-        }
-        BSP_VISION_Poll();
-        uint8_t fresh = vision_ring_new;
-        vision_ring_new = 0U;
-        uint8_t target = vision_ring_found && HAL_GetTick() - vision_ring_rx_ms < STAGE4_FRAME_MS;
-        float gyro;
-        uint8_t gyro_ok = get_yaw_rate(&gyro);
-        if (gyro_ok) last_gyro = now;
-        if (target) last_target = now;
-        const uint8_t reference = heading_locked ||
-                                  (vision_ring_all_visible && vision_ring_yaw_valid);
-        if (!target || !gyro_ok || !reference)
-        {
-            if (movement)
-            {
-                Motor_Stop();
-                stopped_at = HAL_GetTick();
-            }
-            movement = stable = angle_samples = 0U;
-            if ((heading_locked && now - last_target >= 3500U) || now - last_gyro >= 1000U ||
-                (!heading_locked && now - start >= 12000U))
-            {
-                app_dbg_stage4_fault = !gyro_ok ? 2U : !heading_locked ? 7U : 1U;
-                return 0U;
-            }
-        }
-        else if (fresh && (movement || (int32_t)(vision_ring_rx_ms - stopped_at) >= STAGE4_SETTLE_MS))
-        {
-            const float head = ops_jiao;
-            if (vision_ring_all_visible && vision_ring_yaw_valid)
-            {
-                /* Original field convention: positive optical line angle
-                   calls for a negative chassis rotation. */
-                float observed = head - (vision_ring_yaw_tenths - STAGE4_RING_LINE_REF_TENTHS) *
-                                        (3.14159265f / 1800.0f);
-                float innovation = stage4_wrap(observed - candidate_yaw);
-                if (angle_samples == 0U || fabsf(innovation) > 0.08727f)
-                {
-                    candidate_yaw = observed;
-                    angle_samples = 1U;
-                }
-                else
-                {
-                    candidate_yaw += 0.4f * innovation;
-                    if (angle_samples < 3U) angle_samples++;
-                }
-                if (angle_samples >= 3U)
-                {
-                    yaw_target = candidate_yaw;
-                    heading_locked = 1U;
-                }
-            }
-            else angle_samples = 0U;
-
-            /* Mode 3 camera axes: image right = rear, image down = left. */
-            const float x = -(float)vision_ring_dx;
-            const float y = (float)vision_ring_dy;
-            const float yaw_error = stage4_wrap(yaw_target - head);
-            const uint8_t aligned = fabsf(x) <= STAGE4_TOL_PX && fabsf(y) <= STAGE4_TOL_PX;
-            app_dbg_stage4_x = x;
-            app_dbg_stage4_y = y;
-            app_dbg_stage4_heading = yaw_error;
-
-            uint8_t next = 0U;
-            if (heading_locked)
-            {
-                if (fabsf(yaw_error) > STAGE4_HEAD_TOL_RAD) next = 2U;
-                else if (!aligned) next = 1U;
-            }
-            if (next != movement && movement)
-            {
-                Motor_Stop();
-                stopped_at = HAL_GetTick();
-                movement = stable = 0U;
-                base_pose_delay(10U);
-                continue;
-            }
-
-            if (next == 2U)
-            {
-                float w = fmaxf(-STAGE4_HEAD_MAX_W, fminf(STAGE4_HEAD_MAX_W,
-                                                        4.0f * yaw_error - 0.2f * gyro));
-                base_control(0.0f, 0.0f, w);
-                last_progress = now;
-            }
-            else if (next == 1U)
-            {
-                const float error = hypotf(x, y);
-                if (error + 1.0f < best_error)
-                {
-                    best_error = error;
-                    last_progress = now;
-                }
-                if (now - last_progress >= STAGE4_STALL_MS)
-                {
-                    app_dbg_stage4_fault = 3U;
-                    return 0U;
-                }
-                const float gain = fminf(3.0f, STAGE4_MAX_SPEED / error);
-                base_control(x * gain, y * gain, 0.0f);
-            }
-            else if (aligned && heading_locked && fabsf(yaw_error) <= STAGE4_HEAD_TOL_RAD &&
-                     fabsf(gyro) <= 0.08f)
-            {
-                if (++stable >= 3U) return 1U;
-            }
-            else stable = 0U;
-
-            if (next) stable = 0U;
-            movement = next;
-        }
-        base_pose_delay(10U);
-    }
-    app_dbg_stage4_fault = heading_locked ? 4U : 5U;
-    return 0U;
-}
-#endif
-
 void APP_MapTask(void *argument)
 {
-#if APP_FOLLOW_TEST
+#if APP_STAGE3_TEST
     /* ===== 跟随测试：底盘左右 + 前后伸缩 跟随物料 =====
        不走扫码/路线；塔吊底座不旋转，只前推 + 底盘平移。
        map_stage: 80=跟随中 81=已稳定对准 82=超时失败 */
@@ -762,30 +602,8 @@ void APP_MapTask(void *argument)
     /* 4) 接管定位轮询，开始跑图 */
     app_dbg_map_stage = 4U;
     app_dbg_map_running = 1U;
-#if APP_STAGE4_RING_TEST
-    Motor_Stop();
-    uint8_t aligned = 0U;
-    /* Provincial identify_pos(close): retract the push axis to its absolute stow position. */
-    BSP_VISION_Idle();
-    app_grab_vision_owned = 1U;
-    tower_qianhou_stow();
-    uint8_t stowed = tower_qianhou_wait_position(TL_QIANHOU_STOW_DEG, 3500U);
-    if (!stowed)
-    {
-        tower_qianhou_stop();
-        osDelay(60U);
-        tower_qianhou_stow();
-        stowed = tower_qianhou_wait_position(TL_QIANHOU_STOW_DEG, 3500U);
-    }
-    if (stowed)
-    {
-        aligned = app_stage4_align_ring();
-    }
-    else
-    {
-        app_dbg_stage4_fault = 6U;
-        tower_qianhou_stop();
-    }
+#if APP_STAGE4_TEST
+    uint8_t aligned = 1U;
     app_stage4_chassis_parked = 1U;
     Motor_Stop();
     BSP_VISION_Idle();
@@ -834,11 +652,23 @@ void APP_MapTask(void *argument)
 #endif
     if (!aligned) app_dbg_map_fail++;
     for (;;) { osDelay(1000U); }
-#elif APP_STAGE4_HOME_ONLY
+#elif APP_STAGE2_TEST || APP_STAGE5_TEST
     Motor_Stop();
-    BSP_VISION_Idle();
+    BSP_VISION_LoadDefaultTask();
+    uint8_t colors[3], rings[3];
+    uint8_t ok = BSP_VISION_GetTaskBatch(APP_STAGE5_TEST ? 1U : 0U, colors, rings);
+    if (ok && APP_STAGE5_TEST)
+    {
+        app_grab_vision_owned = 1U;
+        ok = APP_StationaryPickup_Run(colors, rings);
+        BSP_VISION_Idle();
+        app_grab_vision_owned = 0U;
+    }
+    else if (ok)
+        ok = app_run_grab_cycles(colors, rings);
+    Motor_Stop();
     app_dbg_map_running = 0U;
-    app_dbg_map_stage = 9U;
+    app_dbg_map_stage = ok ? 9U : 107U;
     for (;;) { osDelay(1000U); }
 #else
     uint8_t qr_scanned = 0U;   /* 本段是否已扫到码（扫码位用） */
@@ -897,10 +727,6 @@ void APP_MapTask(void *argument)
            物料区工作位到达后不再有任何机械臂动作（本次需求：到点即停）。 */
         if (w->phase == 1U)
         {
-#if APP_STAGE4_USE_DEFAULT_TASK
-            BSP_VISION_LoadDefaultTask();
-            qr_scanned = vision_task_valid;
-#else
             tower_qianhou_extend();
         }
 
@@ -943,7 +769,6 @@ void APP_MapTask(void *argument)
             }
             /* 任务码已由 NavTask 锁存到 qr_show 并显示 */
             qr_scanned = (app_dbg_qr_cnt != cnt_before);
-#endif
         }
 
         if (w->phase == 1U && !qr_scanned)
@@ -958,6 +783,21 @@ void APP_MapTask(void *argument)
             if (!BSP_VISION_GetTaskBatch(0U, colors, rings) || !app_run_grab_cycles(colors, rings))
             {
                 app_dbg_map_fail++;
+                break;
+            }
+        }
+        else if (w->phase == 5U && w->dwell)
+        {
+            uint8_t colors[3], rings[3];
+            app_grab_vision_owned = 1U;
+            const uint8_t ok = BSP_VISION_GetTaskBatch(1U, colors, rings) &&
+                               APP_StationaryPickup_Run(colors, rings);
+            BSP_VISION_Idle();
+            app_grab_vision_owned = 0U;
+            if (!ok)
+            {
+                app_dbg_map_fail++;
+                app_dbg_map_stage = 107U;
                 break;
             }
         }
@@ -1133,7 +973,7 @@ void APP_NavTask(void *argument)
             snprintf(buf1, sizeof(buf1), "page0.t1.txt=\"%d %d %d\"",
                      (int)hecal_cmd_dz, (int)hecal_cmd_sh, (int)hecal_cmd_qh);
         }
-#if APP_STAGE4_RING_TEST && APP_STAGE4_TRANSFER_ENABLE
+#if APP_STAGE4_TEST && APP_STAGE4_TRANSFER_ENABLE
         else if (app_stage4_chassis_parked)
         {
             const uint32_t stage = app_dbg_map_stage;
@@ -1144,10 +984,7 @@ void APP_NavTask(void *argument)
                                   step == 5U ? "RETRIEVE FAIL" : step == 6U ? "TRAY FAIL" :
                                   step == 1U ? "PICK FAIL" : "TRANSFER FAIL") : "TRANSFER";
             snprintf(buf0, sizeof(buf0), "page0.t0.txt=\"%s\"", status);
-            if (stage == 105U)
-                snprintf(buf1, sizeof(buf1), "page0.t1.txt=\"CAL ERR:%u\"",
-                         (unsigned)app_dbg_stage4_fault);
-            else if (app_dbg_transfer_fault == 9U)
+            if (app_dbg_transfer_fault == 9U)
                 snprintf(buf1, sizeof(buf1), "page0.t1.txt=\"R:%u RX:%u\"",
                          (unsigned)app_dbg_transfer_vision_target,
                          (unsigned)app_dbg_transfer_ring_reply);
@@ -1229,7 +1066,7 @@ void APP_TowerTask(void *argument)
     hecal_home_req = 0U;
 #endif
 
-#if APP_STAGE4_RING_TEST
+#if APP_STAGE4_TEST
     osDelay(700U);
     if (!TTL_EmmV5_CheckLink(3U, 1U) && !TTL_EmmV5_CheckLink(3U, 1U))
     {
@@ -1246,7 +1083,7 @@ void APP_TowerTask(void *argument)
 #endif
     osDelay(1000);
 
-#if APP_FOLLOW_TEST || !APP_HE_CAL_MODE
+#if APP_STAGE3_TEST || !APP_HE_CAL_MODE
     /* 回零状态和编码器都确认后，才允许后续位置指令。 */
     {
         uint8_t ack = tower_lite_home();

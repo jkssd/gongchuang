@@ -161,38 +161,14 @@ static bool ttl_poll_query(uint8_t addr, uint8_t fn, uint8_t *frame, uint8_t len
 
 bool TTL_EmmV5_CheckLink(uint8_t first, uint8_t second)
 {
-    const uint32_t original = huart3.Init.BaudRate;
-    const uint32_t rates[] = { original, 115200U, 460800U, 256000U, 57600U, 19200U, 9600U };
     uint8_t frame[4];
-    bool ok = false;
     ttl_confirmed_baud = 0U;
-    if (!MotorUart_Lock(&huart3)) return false;
-    for (uint8_t i = 0U; i < sizeof(rates) / sizeof(rates[0]); ++i)
-    {
-        if (huart3.Init.BaudRate != rates[i])
-        {
-            huart3.Init.BaudRate = rates[i];
-            if (HAL_UART_Init(&huart3) != HAL_OK) continue;
-        }
-        uint8_t query[3] = {first, 0x3BU, 0x6BU};
-        if (!ttl_exchange_locked(first, query[1], query, sizeof(query), frame, sizeof(frame)) &&
-            !ttl_poll_query(first, query[1], frame, sizeof(frame)))
-            continue;
-        query[0] = second;
-        if (!ttl_exchange_locked(second, query[1], query, sizeof(query), frame, sizeof(frame)) &&
-            !ttl_poll_query(second, query[1], frame, sizeof(frame)))
-            continue;
-        ttl_confirmed_baud = rates[i];
-        ok = true;
-        break;
-    }
-    if (!ok && huart3.Init.BaudRate != original)
-    {
-        huart3.Init.BaudRate = original;
-        (void)HAL_UART_Init(&huart3);
-    }
-    MotorUart_Unlock(&huart3);
-    return ok;
+    if (huart3.Init.BaudRate != 921600U ||
+        !TTL_EmmV5_Query(first, 0x3BU, frame, sizeof(frame)) ||
+        !TTL_EmmV5_Query(second, 0x3BU, frame, sizeof(frame)))
+        return false;
+    ttl_confirmed_baud = 921600U;
+    return true;
 }
 
 //-------------------------------------------------------------------------------------------------------------------
@@ -206,6 +182,9 @@ bool TTL_EmmV5_CheckLink(uint8_t first, uint8_t second)
 //------------------------------------------------------------------------------------------------------------------
 bool TTL_EmmV5_Query(uint8_t addr, uint8_t fn, uint8_t *frame, uint8_t length)
 {
+    /* Broadcast is used for motion packets only. Queries expect one reply. */
+    if (addr == 0U || frame == NULL || length < 4U || length > sizeof(ttl_rx_dma))
+        return false;
     uint8_t query[3] = {addr, fn, 0x6B};
     if (!MotorUart_Lock(&huart3)) return false;
     bool ok = ttl_exchange_locked(addr, fn, query, sizeof(query), frame, length);

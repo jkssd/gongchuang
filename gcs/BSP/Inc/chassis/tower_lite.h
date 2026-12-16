@@ -51,7 +51,7 @@ float tower_lite_read_angle(void);
 #define TL_PICK_LIFT_DEG  461.5f
 #define TL_PICK_PUSH_DEG  320.0f
 #define TL_MOVING_GRASP_LIMIT_DEG (-335.0f)
-#define TL_FIXED_GRASP_TARGET_DEG (-TL_PICK_LIFT_DEG)
+#define TL_FIXED_GRASP_TARGET_DEG (-820.6f)  /* 原料区动态抓取最终升降轴角度 */
 #define TL_PLACE_BASE_DEG (-410.0f)
 #define TL_PLACE_PUSH_DEG (-315.0f)
 #define TL_PLACE_LIFT_DEG (-412.0f)

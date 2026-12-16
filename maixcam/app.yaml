@@ -6,6 +6,3 @@ icon: app.png
 desc: '111'
 files:
   - main.py
-  - deploy_model/original/model_9181.mud
-  - deploy_model/original/model_9181_npu.axmodel
-  - deploy_model/original/model_9181_vnpu.axmodel

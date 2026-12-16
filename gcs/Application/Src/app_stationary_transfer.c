@@ -329,42 +329,8 @@ static uint8_t pick_material(uint8_t color, uint8_t retain_history, uint32_t tra
     return move_lift(0.0f);
 }
 
-uint8_t APP_StationaryPickup_Run(const uint8_t colors[3], const uint8_t rings[3])
-{
-    app_dbg_transfer_fault = 0U;
-    for (uint8_t i = 0U; i < 3U; ++i)
-    {
-        if (colors[i] < 1U || colors[i] > 6U || rings[i] < 1U || rings[i] > 3U)
-            return 0U;
-    }
-    for (uint8_t i = 0U; i < 3U; ++i)
-    {
-        app_dbg_transfer_cycle = i + 1U;
-        app_dbg_transfer_step = 1U;
-        if (!move_lift(0.0f) || !select_tray(rings[i])) goto failed;
-        if (!pick_material(colors[i], i == 2U, HAL_GetTick())) goto failed;
-        app_dbg_transfer_step = 6U;
-        if (!tower_place_turn_and_retract())
-        {
-            app_dbg_transfer_fault = 7U;
-            goto failed;
-        }
-        if (!move_lift(-TL_PLACE_LIFT_DEG)) goto failed;
-#if APP_TRANSFER_CLAW_ENABLE
-        claw_release_small();
-        osDelay(400U);
-#endif
-        if (!move_lift(0.0f)) goto failed;
-    }
-    app_dbg_transfer_step = 3U;
-    return 1U;
-
-failed:
-    tower_lite_stop();
-    return 0U;
-}
-
-uint8_t APP_StationaryTransfer_Run(const uint8_t colors[3], const uint8_t rings[3])
+uint8_t APP_StationaryTransfer_Run(const uint8_t colors[3], const uint8_t rings[3],
+                                  uint8_t retrieve)
 {
     app_dbg_transfer_fault = 0U;
     for (uint8_t i = 0U; i < 3U; ++i)
@@ -411,8 +377,8 @@ uint8_t APP_StationaryTransfer_Run(const uint8_t colors[3], const uint8_t rings[
 #endif
         if (!move_lift(0.0f)) goto failed;
     }
-    /* The rules require retrieval in the original task order. */
-    for (uint8_t i = 0U; i < 3U; ++i)
+    /* Only the processing area requires retrieval in task order. */
+    for (uint8_t i = 0U; retrieve && i < 3U; ++i)
     {
         app_dbg_transfer_cycle = i + 1U;
         app_dbg_transfer_step = 5U;

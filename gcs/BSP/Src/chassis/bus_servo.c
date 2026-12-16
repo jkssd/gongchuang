@@ -1,6 +1,9 @@
 #include "bus_servo.h"
 #include "usart.h"
 #include "stm32f4xx_hal.h"
+#include "cmsis_os2.h"
+#include "FreeRTOS.h"
+#include "task.h"
 
 /* 幻尔串行总线舵机指令号 */
 #define BUS_CMD_MOVE_TIME_WRITE    1    /* 立即在指定时间内转到目标位置 */
@@ -118,19 +121,29 @@ int16_t bus_servo_read_pos(uint8_t id)
     tx[4] = BUS_CMD_POS_READ;
     tx[5] = bus_checksum(&tx[2], 3);
 
+    const uint8_t scheduler_running = osKernelGetState() == osKernelRunning;
+    if (scheduler_running) vTaskSuspendAll();
     HAL_UART_AbortReceive(&huart6);
     __HAL_UART_CLEAR_OREFLAG(&huart6);
-    if (HAL_UART_Transmit(&huart6, tx, 6, 50) != HAL_OK)
-        return BUS_POS_INVALID;
 
     /* An adapter can echo the request before the servo's reply. Find
-       the complete reply even if the first bytes are echo or noise. */
+       the complete reply. Keep this short UART transaction in one task
+       so a pose task preemption cannot overrun the receive register. */
     uint32_t started = HAL_GetTick();
     uint8_t count = 0U;
-    while (HAL_GetTick() - started < 50U)
+    int16_t position = BUS_POS_INVALID;
+    const HAL_StatusTypeDef sent = HAL_UART_Transmit(&huart6, tx, sizeof(tx), 3U);
+    while (sent == HAL_OK && HAL_GetTick() - started < 12U)
     {
-        uint8_t byte;
-        if (HAL_UART_Receive(&huart6, &byte, 1, 4) != HAL_OK) continue;
+        const uint32_t status = huart6.Instance->SR;
+        if ((status & (USART_SR_RXNE | USART_SR_ORE | USART_SR_FE | USART_SR_NE)) == 0U)
+            continue;
+        const uint8_t byte = (uint8_t)huart6.Instance->DR;
+        if (status & (USART_SR_ORE | USART_SR_FE | USART_SR_NE))
+        {
+            count = 0U;
+            continue;
+        }
         if (count == sizeof(rx))
         {
             for (uint8_t i = 1U; i < sizeof(rx); ++i) rx[i - 1U] = rx[i];
@@ -140,9 +153,14 @@ int16_t bus_servo_read_pos(uint8_t id)
         if (count == sizeof(rx) && rx[0] == 0x55 && rx[1] == 0x55 &&
             rx[2] == id && rx[3] == 5U && rx[4] == BUS_CMD_POS_READ &&
             rx[7] == bus_checksum(&rx[2], 5))
-            return (int16_t)(rx[5] | (rx[6] << 8));
+        {
+            const uint16_t value = rx[5] | ((uint16_t)rx[6] << 8);
+            if (value <= 1000U) position = (int16_t)value;
+            break;
+        }
     }
-    return BUS_POS_INVALID;
+    if (scheduler_running) (void)xTaskResumeAll();
+    return position;
 }
 
 //-------------------------------------------------------------------------------------------------------------------

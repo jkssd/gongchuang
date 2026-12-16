@@ -4,7 +4,7 @@
 #include <stddef.h>
 
 /* Enable encoder display after a successful calibration. */
-#define APP_TOWER_MANUAL_MEASURE 0
+#define APP_TOWER_MANUAL_MEASURE 1
 
 /* Call from the task that owns the tower UART after calibration. */
 void APP_TowerMeasure_Run(void);

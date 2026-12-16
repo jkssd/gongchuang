@@ -218,6 +218,7 @@ void Motor_Stop(void)
 uint8_t Motor_Enable(void)
 {
     Motor_Stop(); // 清旧运动命令，并等待/终止UART5之前的DMA发送
+    if (!MotorUart_Lock(&huart5)) return 0U;
     mmcl_len = 0;
     uint8_t ok = 1;
     for (uint8_t i = 0; i < 4; i++)
@@ -243,6 +244,7 @@ uint8_t Motor_Enable(void)
         HAL_Delay(1);
     }
 
+    MotorUart_Unlock(&huart5);
     if (ok == 0)
     {
         Motor_Stop();
@@ -260,6 +262,9 @@ uint8_t Motor_Enable(void)
 //------------------------------------------------------------------------------------------------------------------
 uint8_t Motor_Release(void)
 {
+    if (!MotorUart_Lock(&huart5)) return 0U;
+    if (huart5.gState != HAL_UART_STATE_READY)
+        (void)HAL_UART_AbortTransmit(&huart5);
     mmcl_len = 0;
     uint8_t ok = 1;
     for (uint8_t i = 0; i < 4; i++)
@@ -284,6 +289,7 @@ uint8_t Motor_Release(void)
         }
         HAL_Delay(1);
     }
+    MotorUart_Unlock(&huart5);
     return ok;
 }
 

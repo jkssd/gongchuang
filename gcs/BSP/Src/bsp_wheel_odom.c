@@ -22,6 +22,8 @@
 #include "main.h"
 #include "cmsis_os.h"
 #include "usart.h"
+#include "FreeRTOS.h"
+#include "task.h"
 
 extern UART_HandleTypeDef huart5;
 
@@ -146,7 +148,10 @@ static uint8_t enco_read_locked(uint8_t addr, uint16_t *raw)
 static uint8_t enco_read_once(uint8_t addr, uint16_t *raw)
 {
     if (!MotorUart_Lock(&huart5)) return 0U;
+    /* At 921600 baud, a task switch can lose several bytes of one reply. */
+    vTaskSuspendAll();
     const uint8_t ok = enco_read_locked(addr, raw);
+    (void)xTaskResumeAll();
     osDelay(1U);
     MotorUart_Unlock(&huart5);
     return ok;

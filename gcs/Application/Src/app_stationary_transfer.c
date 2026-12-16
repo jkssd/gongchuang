@@ -369,12 +369,12 @@ uint8_t APP_StationaryTransfer_Run(const uint8_t colors[3], const uint8_t rings[
         app_dbg_transfer_step = 2U;
         const transfer_pose_t place = ring_approach(rings[i]);
         if (!move_planar(place.d, place.q)) goto failed;
-        app_dbg_transfer_lift_target = place.s;
-        if (!move_lift(place.s)) goto failed;
         osDelay(TRANSFER_SETTLE_MS);
         BSP_VISION_Poll();
-        if (!align_at_height(&place, rings[i], 1U, 0U))
-            goto failed;
+        const transfer_pose_t scan = {place.d, 0.0f, place.q};
+        if (!align_at_height(&scan, rings[i], 1U, 0U)) goto failed;
+        app_dbg_transfer_lift_target = place.s;
+        if (!move_lift(place.s)) goto failed;
 #if APP_TRANSFER_CLAW_ENABLE
         claw_release_small();
         osDelay(400U);

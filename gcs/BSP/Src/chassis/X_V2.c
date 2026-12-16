@@ -149,6 +149,12 @@ void Emm_V5_Multi_Motor_Cmd(uint8_t addr)
 	{
 		// 多电机命令的总字节数
         // 必须先等上一包发送完成，再改写静态cmd，避免覆盖DMA正在读取的数据。
+        if (!MotorUart_Lock(&huart5))
+        {
+            motor_tx_fail++;
+            mmcl_len = 0;
+            return;
+        }
         uint32_t start = HAL_GetTick();
         while (huart5.gState != HAL_UART_STATE_READY && (HAL_GetTick() - start) < 30) { }
         if (huart5.gState != HAL_UART_STATE_READY)
@@ -157,6 +163,7 @@ void Emm_V5_Multi_Motor_Cmd(uint8_t addr)
             motor_tx_wait++;
             motor_tx_fail++;
             mmcl_len = 0;
+            MotorUart_Unlock(&huart5);
             return;
         }
 		len = mmcl_len + 5;
@@ -184,6 +191,7 @@ void Emm_V5_Multi_Motor_Cmd(uint8_t addr)
 		{
 			motor_tx_fail++;
 		}
+        MotorUart_Unlock(&huart5);
         mmcl_len = 0;
 	}
 	else

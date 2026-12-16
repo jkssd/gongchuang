@@ -3,6 +3,7 @@
 #include "math.h"
 #include "bsp_imu.h"
 #include "ops.h"
+#include "usart.h"
 #include <string.h>
 
 static void back_motion_poll(void);
@@ -180,6 +181,7 @@ void Motor_Stop(void)
 {
     back_motion_cancel(); // 急停取消回位，等待服务不能重新发出运动命令。
     extern UART_HandleTypeDef huart5;
+    if (!MotorUart_Lock(&huart5)) return;
 
     car_vel_last[0] = car_vel_last[1] = car_vel_last[2] = car_vel_last[3] = 0;   // 斜坡记账清零：车已停，下一段从0起坡
 
@@ -204,6 +206,7 @@ void Motor_Stop(void)
         }
         HAL_Delay(1);
     }
+    MotorUart_Unlock(&huart5);
 }
 
 //-------------------------------------------------------------------------------------------------------------------

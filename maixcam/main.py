@@ -17,7 +17,7 @@ import time as pytime
 
 import cv2
 import numpy as np
-from maix import app, image, display, nn, key, http
+from maix import app, image, display, nn, http
 
 # ==================== 纯采集模式 ====================
 # 设备上存在此文件时不加载YOLO、不跑扫码，只推纯原图（无识别框），
@@ -28,10 +28,14 @@ CAPTURE_FLAG = "/root/capture_raw_mode"
 # ==================== 模型参数 ====================
 MODEL_PATH = None
 MODEL_CANDIDATES = (
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "model_9181.mud"),
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "deploy_model", "original", "model_9181.mud"),
     # 新训练模型（15类，640输入，优先使用）
     "/root/models/gongchuang_v4/model.mud",
     "/root/models/gongchuang_new_v3.0/model.mud",
     # 原始模型（备用）
+    "/maixapp/apps/w1/model_9181.mud",
+    "/maixapp/apps/w1/deploy_model/original/model_9181.mud",
     "/root/models/model_9181.mud",
     "/root/model_9181.mud",
 )
@@ -71,66 +75,84 @@ CAMERA_HEIGHT = 480
 CAMERA_FPS = 30
 STREAM_EVERY = 2
 
-# 全局：扫码请求标志（按键触发）
-# 规则：短按(<1.2s)触发扫码；长按(>=1.2s)退出程序
-_QR_REQUEST = {"flag": False, "press_ms": 0}
-
-
-def on_exit_key(key_id, state):
-    """按键：按下即进入扫码模式。
-
-    修复要点（现场两个问题）：
-      1) 原来只在"按键释放"时触发扫码，且要求固件上报 KEY_RELEASED；
-         若固件只上报 PRESSED，按键永远无效。
-      2) 原来"长按 >= 1200ms"会调用 app.set_exit_flag(True) 退出应用，
-         于是按键经常表现为"回到桌面菜单"，而不是进入扫码模式。
-    现在：按下立刻进入扫码；任何情况下都不再通过按键退出应用
-    （需要退出请用 SSH kill，或直接断电）。
-    """
-    if key_id in (key.Keys.KEY_NONE, key.Keys.KEY_POWER):
-        return
-
-    pressed = getattr(key.State, "KEY_PRESSED", None)
-    released = getattr(key.State, "KEY_RELEASED", None)
-
-    if pressed is not None and state == pressed:
-        print("      [按键] 按下 -> 进入扫码模式")
-        _QR_REQUEST["flag"] = True
-        return
-    if released is not None and state == released:
-        return                      # 释放不做任何事（尤其不退出应用）
-
-    # 状态枚举不认识时，保守地当作"请求扫码"，保证按键一定有用
-    print("      [按键] 未知状态 -> 进入扫码模式")
-    _QR_REQUEST["flag"] = True
+# FUNC 使用 MaixPy 默认退出行为。扫码由 STM32 请求或定时模式触发。
+_QR_REQUEST = {"flag": False}
 
 
 def find_model_path():
-    if MODEL_PATH and os.path.isfile(MODEL_PATH):
-        return MODEL_PATH
-    for p in MODEL_CANDIDATES:
-        if p and os.path.isfile(p):
-            return p
-    found = []
-    for root, dirs, files in os.walk("/root"):
-        depth = root.count(os.sep) - "/root".count(os.sep)
-        if depth > 2:
-            dirs[:] = []
-            continue
-        for f in files:
-            if f.lower().endswith(".mud"):
-                found.append(os.path.join(root, f))
-    if found:
-        found.sort(key=lambda p: (0 if any(k in p.lower() for k in
-                                            ("gongchuang", "v3", "new")) else 1, p))
-        return found[0]
-    raise FileNotFoundError("找不到 .mud 部署模型，请先用 MaixHub 转换 best.onnx")
+    if MODEL_PATH:
+        if os.path.isfile(MODEL_PATH):
+            return MODEL_PATH
+        raise FileNotFoundError("指定的 YOLO11 模型不存在: " + MODEL_PATH)
+    for path in MODEL_CANDIDATES:
+        if os.path.isfile(path):
+            return path
+    raise FileNotFoundError("找不到项目的 YOLO11 模型，请安装 wifi1 应用包或设置 MODEL_PATH")
+
+
+class LegacyRingDetector:
+    """Run the original 9181 model with native NHWC tensor input."""
+
+    def __init__(self, path):
+        from maix import tensor
+        from types import SimpleNamespace
+        self.tensor = tensor
+        self.detection = SimpleNamespace
+        self.net = nn.NN(path)
+        layer = self.net.inputs_info()[0]
+        self.input_name = layer.name
+        _, self.height, self.width, channels = layer.shape
+        if channels != 3 or layer.dtype != tensor.DType.UINT8:
+            raise RuntimeError("9181 requires a UINT8 NHWC input")
+        self.box_name, self.score_name = [
+            next(output.name for output in self.net.outputs_info() if len(output.shape) == rank)
+            for rank in (4, 3)
+        ]
+        with open(path, encoding="utf-8") as model:
+            labels = next(line for line in model if line.startswith("labels ="))
+        self.labels = [label.strip() for label in labels.split("=", 1)[1].split(",")]
+        grids = []
+        for stride in (8, 16, 32):
+            y, x = np.mgrid[:self.height // stride, :self.width // stride]
+            grids.append(np.stack((x.ravel(), y.ravel(), np.full(x.size, stride)), axis=1))
+        self.grid = np.concatenate(grids)
+
+    def input_width(self):
+        return self.width
+
+    def input_height(self):
+        return self.height
+
+    def detect(self, img, conf_th, iou_th):
+        rgb = np.ascontiguousarray(image.image2cv(img, ensure_bgr=False))
+        value = self.tensor.tensor_from_numpy_uint8(rgb[None, ...])
+        inputs = self.tensor.Tensors()
+        inputs.add_tensor(self.input_name, value, True, False)
+        outputs = self.net.forward(inputs)
+        scores = self.tensor.tensor_to_numpy_float32(outputs[self.score_name])[0]
+        distances = self.tensor.tensor_to_numpy_float32(outputs[self.box_name]).reshape(4, -1)
+        classes = scores.argmax(axis=0)
+        confidence = scores.max(axis=0)
+        selected = np.flatnonzero(confidence >= conf_th)
+        x, y, stride = self.grid[selected].T
+        left, top, right, bottom = distances[:, selected]
+        boxes = np.stack(((x + 0.5 - left) * stride, (y + 0.5 - top) * stride,
+                          (left + right) * stride, (top + bottom) * stride), axis=1)
+        class_boxes = boxes.copy()
+        class_boxes[:, :2] += classes[selected, None] * (2 * max(self.width, self.height))
+        kept = cv2.dnn.NMSBoxes(class_boxes.tolist(), confidence[selected].tolist(), conf_th, iou_th)
+        return [self.detection(x=boxes[i, 0], y=boxes[i, 1], w=boxes[i, 2], h=boxes[i, 3],
+                               class_id=classes[selected[i]], score=confidence[selected[i]])
+                for i in np.asarray(kept).reshape(-1).astype(int)]
 
 
 def load_detector():
     path = find_model_path()
     print("      使用模型:", path)
-    detector = nn.YOLO11(model=path, dual_buff=YOLO_DUAL_BUFF)
+    if os.path.basename(path) == "model_9181.mud":
+        detector = LegacyRingDetector(path)
+    else:
+        detector = nn.YOLO11(model=path, dual_buff=YOLO_DUAL_BUFF)
     labels = list(detector.labels)
     core = MATERIAL_LABELS | set(RING_LABELS)
     missing = core.difference(labels)
@@ -196,7 +218,9 @@ def yolo_detections(detector, labels, frame, tracked_label=None):
             continue
         score = float(obj.score)
         threshold = MATERIAL_MIN_SCORE if label in MATERIAL_LABELS else RING_MIN_SCORE
-        if score < (OCCLUDED_MIN_SCORE if tracked_label and label == tracked_label else threshold):
+        if label == tracked_label:
+            threshold = YOLO_CONF if label == "circle3" else OCCLUDED_MIN_SCORE
+        if score < threshold:
             continue
         x0 = max(0, min(fw - 1, int(round(obj.x * sx))))
         y0 = max(0, min(fh - 1, int(round(obj.y * sy))))
@@ -289,11 +313,13 @@ def parse_task_code(payload):
     for i, ch in enumerate(payload):
         if i in (3, 7, 11):
             continue
-        if not ch.isdigit():
+        if not '1' <= ch <= '6':
             return None
         digits.append(int(ch))
-    if len(digits) != 12:
-        return None
+    for group in range(4):
+        values = digits[3 * group:3 * group + 3]
+        if len(set(values)) != 3 or (group % 2 and max(values) > 3):
+            return None
     return digits
 
 
@@ -618,19 +644,40 @@ def uart_send_raw(color, flags, dx, dy, du=0, dv=0, motion=False):
         return False
 
 
-def uart_send_ring2(detections, width, height):
-    target = max((item for item in detections if item["label"] == "circle2"),
+def uart_send_ring(detections, width, height, ring):
+    target = max((item for item in detections if item["label"] == RING_LABELS[ring - 1]),
                  key=lambda item: item["score"], default=None)
     dx = dy = 0
     if target is not None:
-        # Provincial mode 3 reference (350, 240) at 640x480.
-        # The mode 3 wire format uses half-resolution pixel offsets.
-        dx = int((target["cx"] * 640.0 / width - 350.0) / 2)
-        dy = int((target["cy"] * 480.0 / height - 240.0) / 2)
+        # Use the measured hand-eye reference and the mode 3 half-resolution offsets.
+        dx = round((target["cx"] * 640.0 / width - RAW_REF_X_640) / 2)
+        dy = round((target["cy"] * 480.0 / height - RAW_REF_Y_640) / 2)
     found = int(target is not None)
-    body = [CMD_MODE_RING, found, 2 if found else 0,
+    angle = 0
+    flags = found
+    if ring == 2 and target is not None:
+        centers = [max((item for item in detections if item["label"] == label),
+                       key=lambda item: item["score"], default=None)
+                   for label in RING_LABELS]
+        if all(center is not None for center in centers):
+            flags |= 0x04
+        angles = []
+        for a, b in zip(centers, centers[1:]):
+            if a is None or b is None:
+                continue
+            x = (b["cx"] - a["cx"]) * 640.0 / width
+            y = (b["cy"] - a["cy"]) * 480.0 / height
+            if abs(x) < 32.0:
+                continue
+            line = (math.degrees(math.atan2(y, x)) + 90.0) % 180.0 - 90.0
+            if abs(line) <= 40.0:
+                angles.append(line)
+        if angles and max(angles) - min(angles) <= 5.0:
+            flags |= 0x02
+            angle = round(10 * sum(angles) / len(angles))
+    body = [CMD_MODE_RING, flags, ring if found else 0,
             (dx >> 8) & 0xFF, dx & 0xFF,
-            (dy >> 8) & 0xFF, dy & 0xFF, 0, 0]
+            (dy >> 8) & 0xFF, dy & 0xFF, (angle >> 8) & 0xFF, angle & 0xFF]
     if _uart is not None:
         try:
             _uart.write(bytes([FRAME_HEAD] + body + [sum(body) & 0xFF, FRAME_TAIL]))
@@ -1467,16 +1514,16 @@ def push_frame(stream, frame):
 
 
 def main():
-    key_obj = None
     cap = None
     stream = None
     qr_cam = None
+    usb_role_before_app = None
     try:
         try:
-            key_obj = key.Key(on_exit_key)
-        except Exception as exc:
-            print("      按键初始化失败（可忽略）:", exc)
-            key_obj = None
+            with open(USB_ROLE_PATH) as role:
+                usb_role_before_app = role.read().strip()
+        except OSError:
+            pass
         try:
             switch_usb_to_host()
         except Exception as exc:
@@ -1560,13 +1607,13 @@ def main():
             sim_loop()
             return
 
-        ring_watch = False
+        ring_watch = 0
         while not app.need_exit():
             # ---- 轮询 STM32 模式命令（原工程流程：STM32 走到扫码点发 MODE_QR）----
             command = uart_poll_command()
             if command is not None:
                 mode, color = command
-                ring_watch = mode == CMD_MODE_RING
+                ring_watch = (color or 2) if mode == CMD_MODE_RING and 0 <= color <= 3 else 0
                 if mode == CMD_MODE_QR:
                     print("[UART] 收到 STM32 扫码请求 (MODE_QR)")
                     _QR_REQUEST["flag"] = True
@@ -1594,9 +1641,12 @@ def main():
                     _QR_REQUEST["auto"] = True
                     print("[自动扫码] %d 秒到，切换扫码模式" % AUTO_QR_DELAY_S)
 
-            # ---- 扫码请求（按键 或 自动触发）----
+            if app.need_exit():
+                break
+
+            # ---- 扫码请求（STM32 或定时触发）----
             if _QR_REQUEST["flag"]:
-                ring_watch = False
+                ring_watch = 0
                 raw_watch_set(_raw_watch, 0, False, pytime.monotonic())
                 _QR_REQUEST["flag"] = False
                 _QR_REQUEST["auto"] = False
@@ -1666,7 +1716,8 @@ def main():
             fails = 0
 
             # YOLO 逐帧推理 + 按原工程逻辑画框、坐标
-            detections = yolo_detections(detector, labels, frame, _raw_watch["label"])
+            tracked_label = RING_LABELS[ring_watch - 1] if ring_watch in (1, 3) else _raw_watch["label"]
+            detections = yolo_detections(detector, labels, frame, tracked_label)
 
             if any(item["label"] == _raw_watch["label"] and
                    item["score"] >= MATERIAL_MIN_SCORE for item in detections):
@@ -1678,7 +1729,7 @@ def main():
                     detections.append(recovered)
             frame_height, frame_width = frame.shape[:2]
             if ring_watch:
-                selected = uart_send_ring2(detections, frame_width, frame_height)
+                selected = uart_send_ring(detections, frame_width, frame_height, ring_watch)
             else:
                 selected = raw_watch_send(_raw_watch, detections, frame_width, frame_height,
                                           pytime.monotonic())
@@ -1720,10 +1771,11 @@ def main():
                 cap.release()
             except Exception:
                 pass
-        if key_obj is not None:
+        if usb_role_before_app == "device":
             try:
-                key_obj.close()
-            except Exception:
+                with open(USB_ROLE_PATH, "w") as role:
+                    role.write(usb_role_before_app)
+            except OSError:
                 pass
 
 

@@ -19,6 +19,29 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "usart.h"
+#include "cmsis_os2.h"
+
+static osMutexId_t motor_uart3_lock, motor_uart5_lock;
+
+void MotorUart_Init(void)
+{
+  const osMutexAttr_t attr = {.attr_bits = osMutexPrioInherit};
+  motor_uart3_lock = osMutexNew(&attr);
+  motor_uart5_lock = osMutexNew(&attr);
+}
+
+uint8_t MotorUart_Lock(UART_HandleTypeDef *uart)
+{
+  if (osKernelGetState() != osKernelRunning) return 1U;
+  osMutexId_t lock = uart->Instance == USART3 ? motor_uart3_lock : motor_uart5_lock;
+  return lock != NULL && osMutexAcquire(lock, 40U) == osOK;
+}
+
+void MotorUart_Unlock(UART_HandleTypeDef *uart)
+{
+  if (osKernelGetState() != osKernelRunning) return;
+  osMutexRelease(uart->Instance == USART3 ? motor_uart3_lock : motor_uart5_lock);
+}
 
 /* USER CODE BEGIN 0 */
 

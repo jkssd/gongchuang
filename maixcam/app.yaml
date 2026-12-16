@@ -1,8 +1,11 @@
 id: w1
 name: wifi1
-version: 1.0.3
+version: 1.0.10
 author: '111'
 icon: app.png
 desc: '111'
 files:
   - main.py
+  - deploy_model/original/model_9181.mud
+  - deploy_model/original/model_9181_npu.axmodel
+  - deploy_model/original/model_9181_vnpu.axmodel

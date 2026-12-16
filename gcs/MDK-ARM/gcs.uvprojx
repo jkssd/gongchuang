@@ -400,6 +400,16 @@
               <FilePath>../Application/Src/app_chassis_task.c</FilePath>
             </File>
             <File>
+              <FileName>app_tower_measure.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Application/Src/app_tower_measure.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_stationary_transfer.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Application/Src/app_stationary_transfer.c</FilePath>
+            </File>
+            <File>
               <FileName>main.c</FileName>
               <FileType>1</FileType>
               <FilePath>../Core/Src/main.c</FilePath>

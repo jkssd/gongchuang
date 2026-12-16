@@ -21,6 +21,7 @@
 #include "Base_motor.h"
 #include "main.h"
 #include "cmsis_os.h"
+#include "usart.h"
 
 extern UART_HandleTypeDef huart5;
 
@@ -96,7 +97,7 @@ static int32_t cha16(uint16_t now, uint16_t last)
      2) 发 3 字节请求 {addr, 0x29, 0x6B}；
      3) 逐字节收，最多 8ms，按帧尾对齐扫描 {addr, 0x29, lo, hi, 0x6B}。
    扫描而不是定长收：前面万一有残留字节，扫描能自动对齐，定长收会整帧错位。 */
-static uint8_t enco_read_once(uint8_t addr, uint16_t *raw)
+static uint8_t enco_read_locked(uint8_t addr, uint16_t *raw)
 {
     static uint8_t q[3];
     static uint8_t rx[12];
@@ -140,6 +141,15 @@ static uint8_t enco_read_once(uint8_t addr, uint16_t *raw)
         }
     }
     return 0;
+}
+
+static uint8_t enco_read_once(uint8_t addr, uint16_t *raw)
+{
+    if (!MotorUart_Lock(&huart5)) return 0U;
+    const uint8_t ok = enco_read_locked(addr, raw);
+    osDelay(1U);
+    MotorUart_Unlock(&huart5);
+    return ok;
 }
 
 /* 连读三帧并检查离散度，失败重试。1=拿到可信值。

@@ -22,6 +22,17 @@
 #define VIS_QR_ALT 0x01
 #define VIS_SCAN   0x0B
 #define VIS_RESET  0x0D
+#define VIS_CAMERA_GYRO 0x0E
+#define VIS_CAMERA_GYRO_LEN 7
+#define VIS_STAGE3 0x0F
+#define VIS_STAGE3_LEN 11
+#define VIS_STAGE3_OBJECTS 0x11U
+#define VIS_STAGE3_OBJECTS_LEN 28U
+#define VIS_CAMERA_READY 0x10U
+#define VIS_CAMERA_READY_LEN 7U
+#define VIS_READY_MAGIC 0xA5U
+#define VIS_READY_VERSION 1U
+#define VIS_READY_TIMEOUT_MS 750U
 #define VIS_QR_LEN   16
 #define VIS_SCAN_LEN 7
 #define VIS_HB_LEN   6
@@ -32,11 +43,22 @@ uint8_t vision_ring_new, vision_ring_found;
 uint8_t vision_ring_id;
 uint8_t vision_ring_yaw_valid;
 uint8_t vision_ring_all_visible;
+uint8_t vision_ring_search_flags;
 int16_t vision_ring_yaw_tenths;
 static uint8_t requested_ring = 2U;
 static uint8_t requested_ring_mode = VIS_RING;
 int16_t vision_ring_dx, vision_ring_dy;
 uint32_t vision_ring_rx_ms;
+uint8_t vision_camera_gyro_valid;
+uint16_t vision_camera_gyro_cdeg_s;
+uint32_t vision_camera_gyro_rx_ms;
+uint8_t vision_stage3_new, vision_stage3_found, vision_stage3_gyro_valid;
+int16_t vision_stage3_dx, vision_stage3_dy;
+uint16_t vision_stage3_gyro_cdeg_s;
+uint32_t vision_stage3_rx_ms;
+uint32_t vision_stage3_capture_ms;
+uint8_t vision_stage3_count;
+vision_stage3_object_t vision_stage3_objects[VISION_STAGE3_OBJECTS];
 /* 任务码四组（拆分顺序见 bsp_vision.h 注释） */
 volatile uint8_t batch1_color[3] = {0};
 volatile uint8_t batch1_ring[3] = {0};
@@ -94,6 +116,36 @@ volatile uint32_t vision_raw_rx_ms;
 static uint32_t completed_ms;
 static uint8_t  frame_len_done = 0;
 
+/* UART0 is also the camera's boot console. Accept only an explicit ready
+   heartbeat from the running application, and expire it if the camera stops. */
+volatile uint8_t vis_dbg_camera_ready;
+volatile uint32_t vis_dbg_ready_count, vis_dbg_ready_ms, vis_dbg_tx_blocked;
+static volatile uint8_t vision_tx_busy, vision_command_valid, vision_command_pending;
+static volatile uint8_t vision_command_mode, vision_command_target;
+
+static uint8_t vision_ready_at(uint32_t now)
+{
+    return vis_dbg_camera_ready && now - vis_dbg_ready_ms < VIS_READY_TIMEOUT_MS;
+}
+
+static void vision_camera_heartbeat(const uint8_t *frame)
+{
+    if (frame[2] != VIS_READY_MAGIC || frame[3] != VIS_READY_VERSION || frame[4] > 1U ||
+        frame[5] != (uint8_t)(frame[1] + frame[2] + frame[3] + frame[4])) return;
+    const uint32_t now = HAL_GetTick();
+    if (frame[4])
+    {
+        /* Resend the latest requested mode after the camera reconnects. */
+        if (!vision_ready_at(now) && vision_command_valid) vision_command_pending = 1U;
+        vis_dbg_ready_ms = now;
+        vis_dbg_camera_ready = 1U;
+        ++vis_dbg_ready_count;
+    }
+    else vis_dbg_camera_ready = 0U;
+}
+
+static void vision_flush_command(void);
+
 static uint8_t type_to_len(uint8_t t)
 {
     if (t == VIS_RING || t == VIS_RING_NEAREST) return VIS_RING_LEN;
@@ -101,6 +153,10 @@ static uint8_t type_to_len(uint8_t t)
     if (t == VIS_SCAN || t == VIS_RESET) return VIS_SCAN_LEN;
     if (t == VIS_RAW)  return VIS_RAW_LEN;
     if (t == VIS_RAWV) return VIS_RAWV_LEN;
+    if (t == VIS_CAMERA_GYRO) return VIS_CAMERA_GYRO_LEN;
+    if (t == VIS_STAGE3) return VIS_STAGE3_LEN;
+    if (t == VIS_STAGE3_OBJECTS) return VIS_STAGE3_OBJECTS_LEN;
+    if (t == VIS_CAMERA_READY) return VIS_CAMERA_READY_LEN;
     if (t == 0x00) return VIS_HB_LEN;
     /* 手眼标定指令（见 bsp_hecal.h）*/
     if (t == HEC_MOVE)  return HEC_LEN_MOVE;
@@ -166,6 +222,8 @@ void BSP_VISION_Init(void)
 {
     rx_len = 0;
     rx_ready = 0;
+    vis_dbg_camera_ready = 0U;
+    vision_command_valid = vision_command_pending = vision_tx_busy = 0U;
     /* 提到 FreeRTOS 临界区屏蔽线以上（5 -> 4），避免 ORE 把接收打断 */
     HAL_NVIC_SetPriority(UART4_IRQn, 4, 0);
     HAL_UART_Receive_IT(&huart4, &rx_byte, 1);
@@ -196,10 +254,18 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
         {
             if (b == VIS_TAIL)
             {
-                memcpy(completed_frame, rx_tmp, rx_need);
-                completed_ms = HAL_GetTick();
-                frame_len_done = rx_need;
-                rx_ready = 1;
+                if (rx_tmp[1] == VIS_CAMERA_READY)
+                {
+                    /* A heartbeat must never overwrite an unread vision frame. */
+                    vision_camera_heartbeat(rx_tmp);
+                }
+                else
+                {
+                    memcpy(completed_frame, rx_tmp, rx_need);
+                    completed_ms = HAL_GetTick();
+                    frame_len_done = rx_need;
+                    rx_ready = 1;
+                }
             }
             rx_len = 0;
         }
@@ -274,6 +340,7 @@ void BSP_VISION_Poll(void)
 
     /* 保险：万一 ORE 之类把 HAL 的接收关掉了，这里重新武装（见 vision_rx_rearm） */
     vision_rx_rearm();
+    vision_flush_command();
 
     {
         uint32_t primask = __get_PRIMASK();
@@ -324,6 +391,12 @@ void BSP_VISION_Poll(void)
             }
         }
     }
+    else if (frame[1] == VIS_CAMERA_GYRO && n == VIS_CAMERA_GYRO_LEN)
+    {
+        vision_camera_gyro_rx_ms = rx_ms;
+        vision_camera_gyro_valid = frame[2] == 1U;
+        vision_camera_gyro_cdeg_s = (uint16_t)(((uint16_t)frame[3] << 8) | frame[4]);
+    }
     else if ((frame[1] == VIS_RING || frame[1] == VIS_RING_NEAREST) && n == VIS_RING_LEN)
     {
         if (frame[1] != requested_ring_mode) return;
@@ -335,10 +408,51 @@ void BSP_VISION_Poll(void)
                                  : (vision_ring_id == requested_ring));
         vision_ring_yaw_valid = vision_ring_found && (frame[2] & 0x02U);
         vision_ring_all_visible = vision_ring_found && (frame[2] & 0x04U);
+        vision_ring_search_flags = frame[2] & 0x18U; /* 边缘 / 有圆框 */
         vision_ring_yaw_tenths = (int16_t)(((uint16_t)frame[8] << 8) | frame[9]);
         vision_ring_dx = (int16_t)(((uint16_t)frame[4] << 8) | frame[5]);
         vision_ring_dy = (int16_t)(((uint16_t)frame[6] << 8) | frame[7]);
         vision_ring_new = 1U;
+    }
+    else if (frame[1] == VIS_STAGE3 && n == VIS_STAGE3_LEN)
+    {
+        const uint8_t color = frame[2] >> 5;
+        if (raw_expected_color != color) return;
+        vision_stage3_count = 0U;
+        vision_stage3_rx_ms = rx_ms;
+        vision_stage3_capture_ms = rx_ms;
+        vision_stage3_found = (frame[2] & 1U) != 0U;
+        vision_stage3_gyro_valid = (frame[2] & 2U) != 0U;
+        vision_stage3_dx = (int16_t)(((uint16_t)frame[3] << 8) | frame[4]);
+        vision_stage3_dy = (int16_t)(((uint16_t)frame[5] << 8) | frame[6]);
+        vision_stage3_gyro_cdeg_s = (uint16_t)(((uint16_t)frame[7] << 8) | frame[8]);
+        vision_stage3_new = 1U;
+    }
+    else if (frame[1] == VIS_STAGE3_OBJECTS && n == VIS_STAGE3_OBJECTS_LEN)
+    {
+        const uint8_t color = frame[2] >> 5;
+        const uint8_t count = frame[7];
+        if (raw_expected_color != color || count > VISION_STAGE3_OBJECTS) return;
+        const uint8_t found = frame[2] & 1U;
+        if (found && (!count || frame[8] != color)) return;
+        for (i = 0U; i < count; ++i)
+        {
+            const uint8_t *p = &frame[8U + 6U * i];
+            if (p[0] < 1U || p[0] > 6U) return;
+            vision_stage3_objects[i] = (vision_stage3_object_t){
+                (int16_t)(((uint16_t)p[1] << 8) | p[2]),
+                (int16_t)(((uint16_t)p[3] << 8) | p[4]), p[0], p[5]};
+        }
+        vision_stage3_count = count;
+        vision_stage3_rx_ms = rx_ms;
+        const uint16_t age_ms = (uint16_t)(((uint16_t)frame[5] << 8) | frame[6]);
+        vision_stage3_capture_ms = rx_ms - age_ms - 3U; /* 28 bytes at 115200 baud */
+        vision_stage3_found = found;
+        vision_stage3_gyro_valid = (frame[2] & 2U) != 0U;
+        vision_stage3_gyro_cdeg_s = (uint16_t)(((uint16_t)frame[3] << 8) | frame[4]);
+        vision_stage3_dx = found ? vision_stage3_objects[0].dx : 0;
+        vision_stage3_dy = found ? vision_stage3_objects[0].dy : 0;
+        vision_stage3_new = 1U;
     }
     else if (frame[1] == VIS_RAW || frame[1] == VIS_RAWV)
     {
@@ -401,16 +515,34 @@ void BSP_VISION_Poll(void)
 volatile uint32_t vis_dbg_tx_ok  = 0;
 volatile uint32_t vis_dbg_tx_err = 0;
 
-static uint8_t vision_send_cmd(uint8_t mode, uint8_t target)
+/* Serialize all camera TX users. PA0 stays high-impedance between packets
+   to avoid feeding an unpowered camera through its UART0_RX pin. */
+static uint8_t vision_tx_claim(void)
 {
-    uint8_t f[5];
-    HAL_StatusTypeDef st;
-    f[0] = 0x66;
-    f[1] = mode;
-    f[2] = target;
-    f[3] = (uint8_t)((0x66 + mode + target) & 0xFF);
-    f[4] = 0x77;
-    st = HAL_UART_Transmit(&huart4, f, 5, 100);
+    if (!vision_ready_at(HAL_GetTick()) || vision_tx_busy) return 0U;
+    vision_tx_busy = 1U;
+    return 1U;
+}
+
+static uint8_t vision_tx_packet(uint8_t *data, uint16_t size, uint32_t timeout_ms)
+{
+    if (!vision_ready_at(HAL_GetTick()))
+    {
+        vision_tx_busy = 0U;
+        ++vis_dbg_tx_blocked;
+        return 0U;
+    }
+    GPIO_InitTypeDef pin = {0};
+    pin.Pin = GPIO_PIN_0;
+    pin.Mode = GPIO_MODE_AF_PP;
+    pin.Pull = GPIO_NOPULL;
+    pin.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+    pin.Alternate = GPIO_AF8_UART4;
+    HAL_GPIO_Init(GPIOA, &pin);
+    HAL_StatusTypeDef st = HAL_UART_Transmit(&huart4, data, size, timeout_ms);
+    pin.Mode = GPIO_MODE_INPUT;
+    HAL_GPIO_Init(GPIOA, &pin);
+    vision_tx_busy = 0U;
     if (st == HAL_OK)
     {
         vis_dbg_tx_ok++;
@@ -418,6 +550,48 @@ static uint8_t vision_send_cmd(uint8_t mode, uint8_t target)
     }
     vis_dbg_tx_err++;
     return 0U;
+}
+
+uint8_t BSP_VISION_Transmit(uint8_t *data, uint16_t size, uint32_t timeout_ms)
+{
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    const uint8_t claimed = vision_tx_claim();
+    __set_PRIMASK(primask);
+    if (!claimed) { ++vis_dbg_tx_blocked; return 0U; }
+    return vision_tx_packet(data, size, timeout_ms);
+}
+
+static void vision_flush_command(void)
+{
+    uint8_t mode, target;
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (!vision_ready_at(HAL_GetTick())) vis_dbg_camera_ready = 0U;
+    if (!vision_command_pending || !vision_tx_claim())
+    {
+        __set_PRIMASK(primask);
+        return;
+    }
+    mode = vision_command_mode;
+    target = vision_command_target;
+    vision_command_pending = 0U;
+    __set_PRIMASK(primask);
+
+    uint8_t frame[5] = {VIS_HEAD, mode, target, (uint8_t)(VIS_HEAD + mode + target), VIS_TAIL};
+    if (!vision_tx_packet(frame, sizeof(frame), 100U)) vision_command_pending = 1U;
+}
+
+static void vision_send_cmd(uint8_t mode, uint8_t target)
+{
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    vision_command_mode = mode;
+    vision_command_target = target;
+    vision_command_valid = vision_command_pending = 1U;
+    if (!vision_ready_at(HAL_GetTick())) ++vis_dbg_tx_blocked;
+    __set_PRIMASK(primask);
+    vision_flush_command();
 }
 
 void BSP_VISION_RequestQR(void)
@@ -430,6 +604,11 @@ void BSP_VISION_RequestQR(void)
 void BSP_VISION_RequestRing2(void)
 {
     BSP_VISION_RequestRing(2U);
+}
+
+void BSP_VISION_RequestCameraGyro(void)
+{
+    (void)vision_send_cmd(VIS_CAMERA_GYRO, 0U);
 }
 
 void BSP_VISION_RequestRing(uint8_t ring)
@@ -451,7 +630,7 @@ void BSP_VISION_RequestRingNearest(void)
    原工程 raw_zone_watch(c) 的等价实现：mode=2, target=颜色编号 */
 void BSP_VISION_ExpectRawColor(uint8_t color)
 {
-    raw_expected_color = (color >= 1U && color <= 6U) ? color : 0U;
+    raw_expected_color = color <= BSP_VISION_RAW_NEAREST ? color : 0U;
     vision_raw_new = 0U;
     vision_raw_found = 0U;
     vision_raw_aux_prediction = 0U;
@@ -469,6 +648,14 @@ void BSP_VISION_RawWatchV(uint8_t color)
 {
     vis_dbg_raw_requested_color = color;
     vision_send_cmd(VIS_RAWV, color);
+}
+
+void BSP_VISION_RequestStage3(uint8_t color)
+{
+    if (color < 1U || color > 6U) return;
+    if (raw_expected_color != color) vision_stage3_new = 0U;
+    raw_expected_color = color;
+    vision_send_cmd(VIS_STAGE3_OBJECTS, color);
 }
 
 /* 最近一帧是否带帧间运动量 */

@@ -4,7 +4,7 @@
 #include "stm32f4xx_hal.h"
 
 /* ============================================================
-   夹爪总线舵机（幻尔）：USART6, PC6=TX / PC7=RX, 115200 8N1
+   夹爪总线舵机（幻尔）：USART6, PC6=TX, 115200 8N1
    —— 协议照搬原工程 bus_servo.c
    本文件只做薄封装：底层协议实现在 BSP/Src/chassis/bus_servo.c，
    车盘 PWM 实现在 BSP/Src/chassis/servo.c（TIM1_CH1 / PA8）。
@@ -55,27 +55,48 @@ void claw_release_small(void) { bus_servo_move_angle(CLAW_BUS_ID, CLAW_ANGLE_REL
 void claw_set_open(void)     { bus_servo_move_angle(CLAW_BUS_ID, CLAW_ANGLE_OPEN, 100); }
 volatile float claw_dbg_close_angle = 999.0f;
 
-void claw_start_close(void)
+uint8_t claw_send_close(void)
 {
-    bus_servo_load(CLAW_BUS_ID, 1);
+    return bus_servo_move(CLAW_BUS_ID, CLAW_CLOSE_POS, 100U);
+}
+
+uint8_t claw_start_close(void)
+{
+    const uint8_t loaded = bus_servo_load(CLAW_BUS_ID, 1U);
     HAL_Delay(20U);
-    bus_servo_move_angle(CLAW_BUS_ID, CLAW_ANGLE_CLOSE, 100);
+    const uint8_t first = claw_send_close();
+#if CLAW_TX_ONLY
+    /* A duplicate absolute position is idempotent and tolerates a lost TX frame. */
+    HAL_Delay(30U);
+    const uint8_t second = claw_send_close();
+    return loaded && (first || second);
+#else
+    return loaded && first;
+#endif
 }
 
 uint8_t claw_close_confirmed(void)
 {
-    claw_start_close();
+    if (!claw_start_close()) return 0U;
     HAL_Delay(150U);
+#if CLAW_TX_ONLY
+    return 1U; /* Closing time elapsed; grip is not measured. */
+#else
     claw_dbg_close_angle = bus_servo_read_angle(CLAW_BUS_ID);
     return claw_dbg_close_angle >= CLAW_ANGLE_CLOSE - 3.0f &&
            claw_dbg_close_angle <= CLAW_ANGLE_CLOSE + 3.0f;
+#endif
 }
 
 uint8_t claw_grip_contact_detected(void)
 {
+#if CLAW_TX_ONLY
+    return 0U;
+#else
     claw_dbg_close_angle = bus_servo_read_angle(CLAW_BUS_ID);
     return claw_dbg_close_angle >= 125.0f &&
            claw_dbg_close_angle < CLAW_ANGLE_CLOSE - 3.0f;
+#endif
 }
 
 void claw_set_close(void)

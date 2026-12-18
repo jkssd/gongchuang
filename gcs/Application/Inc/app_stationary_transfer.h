@@ -5,7 +5,8 @@
 
 #define APP_STAGE4_TRANSFER_ENABLE 1
 #define APP_STAGE4_USE_DEFAULT_TASK 1
-#define APP_TRANSFER_CLAW_ENABLE   0
+#define APP_TRANSFER_CLAW_ENABLE   1
+#define APP_TRANSFER_PLACE_VISION_ENABLE 0  /* 下降到标定高度后直接放料。 */
 
 #if APP_STAGE4_TRANSFER_ENABLE
 extern volatile uint8_t app_dbg_transfer_cycle;

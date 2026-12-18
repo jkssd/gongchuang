@@ -49,17 +49,26 @@ extern volatile int8_t  vision_reset_dx, vision_reset_dy;
 
 void BSP_VISION_Init(void);
 void BSP_VISION_Poll(void);
+/* Camera UART0 TX is permitted only while the application heartbeat is fresh.
+   Ready frame from camera: [66][10][A5][01][state][sum][77]. */
+uint8_t BSP_VISION_Transmit(uint8_t *data, uint16_t size, uint32_t timeout_ms);
 /* 请求 MaixCAM 开始扫码：[66][01][00][CHK][77]（MODE_QR=1，原工程 identify_QR_code） */
 void BSP_VISION_RequestQR(void);
 void BSP_VISION_RequestRing2(void);
 void BSP_VISION_RequestRing(uint8_t ring);
 /* 放料对中：请求 MaixCAM 选最靠近手眼标定中心的圆环（不区分 circle1/2/3） */
 void BSP_VISION_RequestRingNearest(void);
+#define BSP_VISION_RAW_NEAREST 7U
 extern uint8_t vision_ring_new, vision_ring_found;
 extern uint8_t vision_ring_id;
 extern uint8_t vision_ring_yaw_valid;
 extern uint8_t vision_ring_all_visible;
+extern uint8_t vision_ring_search_flags;
 extern int16_t vision_ring_yaw_tenths;
+extern uint8_t vision_camera_gyro_valid;
+extern uint16_t vision_camera_gyro_cdeg_s;
+extern uint32_t vision_camera_gyro_rx_ms;
+void BSP_VISION_RequestCameraGyro(void);
 extern int16_t vision_ring_dx, vision_ring_dy;
 extern uint32_t vision_ring_rx_ms;
 /* 让 MaixCAM 回到空闲：[66][00][00][CHK][77]（原工程 visual_idle） */
@@ -85,6 +94,22 @@ extern volatile uint8_t vis_dbg_raw_requested_color, vis_dbg_raw_reply_color;
 extern volatile uint32_t vis_dbg_raw_color_rejects;
 /* 请求追踪指定颜色，并要求回传帧间运动量（13 字节帧：dx,dy,du,dv） */
 void BSP_VISION_RawWatchV(uint8_t color);
+void BSP_VISION_RequestStage3(uint8_t color);
+extern uint8_t vision_stage3_new, vision_stage3_found, vision_stage3_gyro_valid;
+extern int16_t vision_stage3_dx, vision_stage3_dy;
+extern uint16_t vision_stage3_gyro_cdeg_s;
+extern uint32_t vision_stage3_rx_ms;
+
+/* Stage-three observations at capture time, with the requested target first
+   when found. Up to three current detections share the same capture pose. */
+#define VISION_STAGE3_OBJECTS 3U
+typedef struct {
+    int16_t dx, dy;
+    uint8_t color, size_px;
+} vision_stage3_object_t;
+extern vision_stage3_object_t vision_stage3_objects[VISION_STAGE3_OBJECTS];
+extern uint8_t vision_stage3_count;
+extern uint32_t vision_stage3_capture_ms;
 /* 帧间运动量是否可用（最近一帧是否为带运动量的 13 字节帧） */
 uint8_t BSP_VISION_HasUV(void);
 void BSP_VISION_Idle(void);

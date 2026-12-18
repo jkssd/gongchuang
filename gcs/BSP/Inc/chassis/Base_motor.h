@@ -51,6 +51,7 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
 // tx/ty为场地坐标mm，head为角度；到位判断和急停与goto_xy_ops一致。
 void goto_xy_back(float tx, float ty, float head);
 // 非阻塞回位：由base_pose_poll推进；wait返回1完成，0表示故障/取消。
+extern volatile uint8_t base_dbg_back_reason;
 uint8_t goto_xy_back_start(float tx, float ty, float head);
 uint8_t goto_xy_back_wait(void);
 uint8_t goto_xy_back_failed(void);

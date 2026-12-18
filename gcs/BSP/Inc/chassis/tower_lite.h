@@ -13,6 +13,7 @@ void tower_lift_set_enabled(uint8_t enabled);
 uint8_t tower_lite_home(void);
 /* 等待回零完成：轮询0x3B回零状态标志，返回1=两轴回零完成，0=超时 */
 uint8_t tower_lite_wait_home(uint32_t timeout_ms);
+extern volatile uint8_t tower_lite_home_fault;
 /* 底座转到指定角度(度，电机轴角度，带符号)，非阻塞 */
 void tower_lite_turn(float angle_deg);
 
@@ -22,11 +23,12 @@ void tower_lite_turn(float angle_deg);
    接近夹取点才用 tower_qianhou_extend() 伸出。 */
 #define TL_BASE_HOME_DEG        0.0f
 #define TL_QIANHOU_HOME_DEG     0.0f
-#define TL_QIANHOU_STOW_DEG   320.0f   /* 收缩到底 */
+#define TL_QIANHOU_STOW_DEG   300.0f   /* 收缩工作上限 */
 #define TL_QIANHOU_WORK_DEG   220.0f   /* 伸出/工作位 */
 
 /* 前后轴转到指定角度(度)，非阻塞 */
 void tower_qianhou_move(float angle_deg);
+void tower_qianhou_move_profile(float angle_deg, uint16_t rpm);
 void tower_qianhou_stop(void);
 /* 缩到最里面（空闲姿态） */
 void tower_qianhou_stow(void);
@@ -47,26 +49,35 @@ float tower_lite_read_angle(void);
 
 /* 升降轴转到指定角度（0=零位，760=抓料高度），非阻塞 */
 /* Encoder coordinate with the upper reset position defined as zero. */
-#define TL_PICK_BASE_DEG  162.0f
-#define TL_PICK_LIFT_DEG  461.5f
-#define TL_PICK_PUSH_DEG  320.0f
-#define TL_MOVING_GRASP_LIMIT_DEG (-335.0f)
+#define TL_TRAY_BASE_MOTOR_DEG  420.0f
+#define TL_PICK_BASE_DEG  (TL_TRAY_BASE_MOTOR_DEG / 2.5f)
+#define TL_PICK_LIFT_DEG  505.7f
+#define TL_PICK_PUSH_DEG  306.5f
+#define TL_MOVING_GRASP_LIMIT_DEG (-650.0f) /* 预下降最深位置，最终夹取另用标定角。 */
 #define TL_FIXED_GRASP_TARGET_DEG (-820.6f)  /* 原料区动态抓取最终升降轴角度 */
-#define TL_PLACE_BASE_DEG (-410.0f)
-#define TL_PLACE_PUSH_DEG (-315.0f)
-#define TL_PLACE_LIFT_DEG (-412.0f)
+#define TL_PLACE_BASE_DEG (-TL_TRAY_BASE_MOTOR_DEG) /* 电机轴角，沿用料盘转向 */
+#define TL_PLACE_PUSH_DEG (-TL_QIANHOU_STOW_DEG)
+#define TL_PLACE_LIFT_DEG (-TL_PICK_LIFT_DEG)
 int32_t tower_qianhou_read_position(void);
 uint8_t tower_qianhou_wait_position(float angle_deg, uint32_t timeout_ms);
 uint8_t tower_grasp_drop_begin(void);
 uint8_t tower_grasp_pre_lower_begin(float angle_deg);
+uint8_t tower_grasp_pre_lower_update(float angle_deg);
 uint8_t tower_grasp_update_lower(float angle_deg);
 int8_t tower_grasp_lift_poll(void); /* -1 failed, 0 moving, 1 arrived */
+int8_t tower_grasp_final_lift_poll(void);
 void tower_grasp_lift_stop(void);
 uint8_t tower_grasp_recover_to_top(void);
 /* Move to the lift angle shown on the manual measurement screen. */
 uint8_t tower_lift_move_calibrated(float degrees);
+/* Service a caller while waiting for the calibrated lift to settle. */
+uint8_t tower_lift_move_calibrated_with_poll(float degrees,
+                                            void (*poll)(int32_t position, void *context),
+                                            void *context);
 uint8_t tower_test_fixed_grasp_drop(void);
 uint8_t tower_test_return_to_top(void);
+extern volatile uint8_t tower_place_turn_state;
+extern volatile int32_t tower_place_base_position, tower_place_push_position;
 uint8_t tower_place_turn_and_retract(void);
 uint8_t tower_place_lower(void);
 uint8_t tower_place_return_to_zero(void);

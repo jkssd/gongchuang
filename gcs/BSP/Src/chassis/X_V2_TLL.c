@@ -13,11 +13,43 @@ __IO uint16_t ttl_mmcl_len = 0, ttl_mmcl_buf[TTL_MMCL_LEN] = {0};
 volatile uint32_t ttl_rx_diag[8];
 static uint8_t ttl_rx_dma[64];
 volatile uint32_t ttl_confirmed_baud;
+volatile uint32_t ttl_query_retries, ttl_query_timeouts;
+volatile uint32_t ttl_poll_success, ttl_poll_frame_errors, ttl_dma_success;
+static uint32_t ttl_next_tx_ms;
+#define TTL_QUERY_GAP_MS  5U
+#define TTL_MOTION_GAP_MS  6U
+
+/* Hold the bus mutex across the quiet interval as well as the transaction. */
+static void ttl_wait_bus(void)
+{
+    while ((int32_t)(HAL_GetTick() - ttl_next_tx_ms) < 0)
+    {
+        if (osKernelGetState() == osKernelRunning) osDelay(1U);
+        else HAL_Delay(1U);
+    }
+}
+
+static void ttl_drain_rx(void)
+{
+    if (huart3.RxState != HAL_UART_STATE_READY)
+        (void)HAL_UART_AbortReceive(&huart3);
+    __HAL_UART_DISABLE_IT(&huart3, UART_IT_RXNE);
+    __HAL_UART_DISABLE_IT(&huart3, UART_IT_PE);
+    __HAL_UART_DISABLE_IT(&huart3, UART_IT_ERR);
+    __HAL_UART_CLEAR_OREFLAG(&huart3);
+    /* Drain residual acknowledgement bytes before arming a new query. */
+    for (uint8_t i = 0U; i < 64U && __HAL_UART_GET_FLAG(&huart3, UART_FLAG_RXNE); ++i)
+        (void)huart3.Instance->DR;
+}
 
 static HAL_StatusTypeDef ttl_send(uint8_t *data, uint16_t size, uint32_t timeout)
 {
     if (!MotorUart_Lock(&huart3)) return HAL_BUSY;
+    ttl_wait_bus();
+    ttl_drain_rx();
     HAL_StatusTypeDef status = HAL_UART_Transmit(&huart3, data, size, timeout);
+    /* Multi-address motion can return several acknowledgements. */
+    ttl_next_tx_ms = HAL_GetTick() + TTL_MOTION_GAP_MS;
     MotorUart_Unlock(&huart3);
     return status;
 }
@@ -37,6 +69,7 @@ static int ttl_reply_offset(const uint8_t *rx, uint8_t n, uint8_t addr,
 {
     for (int j = 0; j + length <= n; ++j)
         if (rx[j] == addr && rx[j + 1] == fn && rx[j + length - 1] == 0x6B &&
+            (fn != 0x36U || rx[j + 2] <= 1U) &&
             (fn != 0x21 || n - j == length))
         {
           return j;
@@ -65,9 +98,8 @@ static bool ttl_exchange_locked(uint8_t addr, uint8_t fn, const uint8_t *cmd,
     {
       return false;
     }
-    if (huart3.RxState != HAL_UART_STATE_READY)
-        (void)HAL_UART_AbortReceive(&huart3);
-    __HAL_UART_CLEAR_OREFLAG(&huart3);
+    ttl_wait_bus();
+    ttl_drain_rx();
     /* Arm RX before transmitting. DMA captures the complete reply even if
        a higher-priority FreeRTOS task preempts the caller at 921600 baud. */
     if (HAL_UART_Receive_DMA(&huart3, rx, capacity) != HAL_OK)
@@ -79,17 +111,21 @@ static bool ttl_exchange_locked(uint8_t addr, uint8_t fn, const uint8_t *cmd,
     {
         ++ttl_rx_diag[2];
         (void)HAL_UART_AbortReceive(&huart3);
+        ttl_next_tx_ms = HAL_GetTick() + TTL_MOTION_GAP_MS;
         return false;
     }
     uint32_t start = HAL_GetTick();
     int reply = -1;
     uint8_t previous_size = 0U;
-    while (HAL_GetTick() - start < 28U)
+    const uint32_t timeout = (fn == 0x36U || fn == 0x3AU || fn == 0x3BU) ? 20U : 28U;
+    while (HAL_GetTick() - start < timeout)
     {
         uint8_t n = (uint8_t)(capacity - __HAL_DMA_GET_COUNTER(huart3.hdmarx));
         if (fn != 0x21U || n == previous_size)
             reply = ttl_reply_offset(rx, n, addr, fn, length);
-        if (reply >= 0 || n == capacity) break;
+        if (reply >= 0 || n == capacity ||
+            (huart3.ErrorCode != HAL_UART_ERROR_NONE && huart3.RxState != HAL_UART_STATE_BUSY_RX))
+            break;
         previous_size = n;
         if (osKernelGetState() == osKernelRunning) osDelay(1U);
         else HAL_Delay(1U);
@@ -99,13 +135,77 @@ static bool ttl_exchange_locked(uint8_t addr, uint8_t fn, const uint8_t *cmd,
     ttl_rx_diag[6] += ttl_rx_diag[4];
     ttl_rx_diag[7] = (addr << 8) | fn;
     (void)HAL_UART_AbortReceive(&huart3);
+    ttl_next_tx_ms = HAL_GetTick() + TTL_QUERY_GAP_MS;
     if (reply >= 0)
     {
         memcpy(frame, rx + reply, length);
         ++ttl_rx_diag[3];
+        ++ttl_dma_success;
         return true;
     }
     return false;
+}
+
+/* The provincial project reads each addressed reply directly. Keep only
+   this short exchange in one task, with hardware interrupts still active.
+   Unlike HAL DMA reception, a framing error on one byte does not terminate
+   the whole receive window. */
+static bool ttl_poll_exchange_locked(uint8_t addr, uint8_t fn, const uint8_t *cmd,
+                                  uint8_t cmd_length, uint8_t *frame, uint8_t length)
+{
+    if (addr == 0U || !cmd || !frame || cmd_length == 0U ||
+        length < 4U || length > 32U || huart3.gState != HAL_UART_STATE_READY)
+        return false;
+    ttl_wait_bus();
+    ttl_drain_rx();
+    uint8_t rx[32], count = 0U;
+    uint32_t errors = 0U, received_bytes = 0U;
+    int reply = -1;
+    const uint8_t running = osKernelGetState() == osKernelRunning;
+    if (running) vTaskSuspendAll();
+    if (HAL_UART_Transmit(&huart3, (uint8_t *)cmd, cmd_length, 10U) == HAL_OK)
+    {
+        const uint32_t start = HAL_GetTick();
+        const uint32_t timeout = cmd_length == 3U ? 10U : 20U;
+        while (HAL_GetTick() - start < timeout)
+        {
+            const uint32_t sr = huart3.Instance->SR;
+            const uint32_t bad = sr & (USART_SR_FE | USART_SR_NE | USART_SR_ORE | USART_SR_PE);
+            if (!bad && !(sr & USART_SR_RXNE)) continue;
+            const uint8_t byte = (uint8_t)huart3.Instance->DR;
+            if (bad)
+            {
+                ++ttl_poll_frame_errors;
+                if (bad & USART_SR_FE) errors |= HAL_UART_ERROR_FE;
+                if (bad & USART_SR_NE) errors |= HAL_UART_ERROR_NE;
+                if (bad & USART_SR_ORE) errors |= HAL_UART_ERROR_ORE;
+                if (bad & USART_SR_PE) errors |= HAL_UART_ERROR_PE;
+                count = 0U;
+                continue;
+            }
+            ++received_bytes;
+            if (count == sizeof(rx))
+            {
+                memmove(rx, rx + count - length + 1U, length - 1U);
+                count = length - 1U;
+            }
+            rx[count++] = byte;
+            reply = ttl_reply_offset(rx, count, addr, fn, length);
+            if (reply >= 0) break;
+        }
+    }
+    else ++ttl_rx_diag[2];
+    ttl_next_tx_ms = HAL_GetTick() + TTL_QUERY_GAP_MS;
+    if (running) (void)xTaskResumeAll();
+    ttl_rx_diag[4] = received_bytes;
+    ttl_rx_diag[5] |= errors;
+    ttl_rx_diag[6] += received_bytes;
+    ttl_rx_diag[7] = (addr << 8) | fn;
+    if (reply < 0) return false;
+    memcpy(frame, rx + reply, length);
+    ++ttl_rx_diag[3];
+    ++ttl_poll_success;
+    return true;
 }
 
 static bool ttl_exchange(uint8_t addr, uint8_t fn, const uint8_t *cmd,
@@ -116,47 +216,13 @@ static bool ttl_exchange(uint8_t addr, uint8_t fn, const uint8_t *cmd,
         ++ttl_rx_diag[0];
         return false;
     }
-    const bool received = ttl_exchange_locked(addr, fn, cmd, cmd_length, frame, length);
-    if (osKernelGetState() == osKernelRunning) osDelay(1U);
+    /* Never resend an action just to recover a missing acknowledgement. */
+    const bool received = length <= 8U ?
+        ttl_poll_exchange_locked(addr, fn, cmd, cmd_length, frame, length) :
+        ttl_exchange_locked(addr, fn, cmd, cmd_length, frame, length);
+    if (cmd_length > 3U) ttl_next_tx_ms = HAL_GetTick() + TTL_MOTION_GAP_MS;
     MotorUart_Unlock(&huart3);
     return received;
-}
-
-/* Compare against the original one-address polling method. Keep the short
-   receive window in one task while leaving UART and timer IRQs enabled. */
-static bool ttl_poll_query(uint8_t addr, uint8_t fn, uint8_t *frame, uint8_t length)
-{
-    uint8_t query[3] = {addr, fn, 0x6BU};
-    uint8_t rx[32], count = 0U;
-    vTaskSuspendAll();
-    __HAL_UART_CLEAR_OREFLAG(&huart3);
-    const uint32_t start = HAL_GetTick();
-    if (HAL_UART_Transmit(&huart3, query, sizeof(query), 3U) == HAL_OK)
-    {
-        while (HAL_GetTick() - start < 5U && count < sizeof(rx))
-        {
-            const uint32_t status = huart3.Instance->SR;
-            if (status & (USART_SR_RXNE | USART_SR_FE | USART_SR_NE | USART_SR_ORE))
-            {
-                const uint8_t byte = (uint8_t)huart3.Instance->DR;
-                if (status & (USART_SR_FE | USART_SR_NE | USART_SR_ORE))
-                    count = 0U;
-                else
-                {
-                    rx[count++] = byte;
-                    const int offset = ttl_reply_offset(rx, count, addr, fn, length);
-                    if (offset >= 0)
-                    {
-                        memcpy(frame, rx + offset, length);
-                        (void)xTaskResumeAll();
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    (void)xTaskResumeAll();
-    return false;
 }
 
 bool TTL_EmmV5_CheckLink(uint8_t first, uint8_t second)
@@ -186,12 +252,22 @@ bool TTL_EmmV5_Query(uint8_t addr, uint8_t fn, uint8_t *frame, uint8_t length)
     if (addr == 0U || frame == NULL || length < 4U || length > sizeof(ttl_rx_dma))
         return false;
     uint8_t query[3] = {addr, fn, 0x6B};
-    if (!MotorUart_Lock(&huart3)) return false;
-    bool ok = ttl_exchange_locked(addr, fn, query, sizeof(query), frame, length);
-    if (!ok && osKernelGetState() == osKernelRunning &&
-        (fn == 0x36U || fn == 0x3AU || fn == 0x3BU))
-        ok = ttl_poll_query(addr, fn, frame, length);
-    if (osKernelGetState() == osKernelRunning) osDelay(1U);
+    if (!MotorUart_Lock(&huart3))
+    {
+        ++ttl_rx_diag[0];
+        return false;
+    }
+    const uint8_t short_query = fn == 0x36U || fn == 0x3AU || fn == 0x3BU;
+    bool ok = short_query ?
+        ttl_poll_exchange_locked(addr, fn, query, sizeof(query), frame, length) :
+        ttl_exchange_locked(addr, fn, query, sizeof(query), frame, length);
+    if (!ok && short_query)
+    {
+        ++ttl_query_retries;
+        ttl_next_tx_ms = HAL_GetTick() + TTL_MOTION_GAP_MS;
+        ok = ttl_exchange_locked(addr, fn, query, sizeof(query), frame, length);
+    }
+    if (!ok) ++ttl_query_timeouts;
     MotorUart_Unlock(&huart3);
     return ok;
 }

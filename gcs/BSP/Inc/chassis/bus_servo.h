@@ -11,26 +11,27 @@
 ======================================================== */
 
 #define CLAW_BUS_ID     1       /* 爪子舵机ID（出厂默认1） */
+#define CLAW_TX_ONLY    1U      /* USART6 仅发送动作，夹爪按时序继续。 */
 
 /* 开合位置 0~1000(=0~240°)：按原PWM舵机 open=0°/close=80° 换算的初值，
    上车实测开合幅度不对就只改这两个宏 */
 #define CLAW_OPEN_POS   0       /* 张爪位置 */
-#define CLAW_CLOSE_POS  333     /* 合爪位置（80/240*1000≈333） */
+#define CLAW_CLOSE_POS  620     /* 实车标定的舵机原始合爪位置 */
 #define CLAW_MOVE_MS    500     /* 开合动作时间ms：太小撞、太慢拖沓 */
 
 /* 上电调一次：给爪子舵机上力矩，在物理原位锁住（内部只执行一次，不发动作不跳位） */
 void claw_bus_init(void);
 
 /* ms内匀速转到pos（0~1000）；只发不等 */
-void bus_servo_move(uint8_t id, uint16_t pos, uint16_t ms);
+uint8_t bus_servo_move(uint8_t id, uint16_t pos, uint16_t ms);
 
 /* 直接给角度版：ms内匀速转到angle（0~240°，内部自动换算pos） */
-void bus_servo_move_angle(uint8_t id, float angle, uint16_t ms);
+uint8_t bus_servo_move_angle(uint8_t id, float angle, uint16_t ms);
 
 /* 力矩开关：1=上力矩保持  0=卸力放松 */
-void bus_servo_load(uint8_t id, uint8_t on);
+uint8_t bus_servo_load(uint8_t id, uint8_t on);
 
-/* 读当前位置 0~1000；失败返回 -9999 */
+/* 读当前位置 0~1000；读取失败或 TX-only 模式返回 -9999。 */
 int16_t bus_servo_read_pos(uint8_t id);
 
 /* 读当前角度 0~240°；失败返回 999 */

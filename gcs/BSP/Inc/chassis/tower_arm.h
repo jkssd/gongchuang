@@ -61,7 +61,7 @@
 #define TOWER_CLAW_CLOSE  0U
 
 /* 前后伸缩轴：收缩到底 / 识别抓取伸出位 */
-#define CLAW_QIANHOU_STOW_DEG   320.0f   /* 收缩到底 */
+#define CLAW_QIANHOU_STOW_DEG   300.0f   /* 收缩工作上限 */
 #define CLAW_QIANHOU_READY_DEG  280.0f   /* 识别/抓取伸出位 */
 
 /* 圆环/车盘 槽号有效范围 */

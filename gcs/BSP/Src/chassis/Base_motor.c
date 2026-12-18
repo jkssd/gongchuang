@@ -241,7 +241,7 @@ uint8_t Motor_Enable(void)
         {
             ok = 0;
         }
-        HAL_Delay(1);
+        HAL_Delay(5U);
     }
 
     MotorUart_Unlock(&huart5);
@@ -287,7 +287,7 @@ uint8_t Motor_Release(void)
         {
             ok = 0;
         }
-        HAL_Delay(1);
+        HAL_Delay(5U);
     }
     MotorUart_Unlock(&huart5);
     return ok;
@@ -739,9 +739,8 @@ uint8_t turn_to_head(float target)
 
 // ==================== 故障检查和回位转向斜坡 ====================
 #define GOTO_TIMEOUT_MS    15000U // 单段最长运行时间ms
-#define GOTO_POS_WAIT_MS   300U   // 已发平移命令但位置不变化的退出时间ms
-#define GOTO_WACC          30.0f  // 仅回位函数使用：转向加速度rad/s²
-#define GOTO_WDEC          20.0f  // 仅回位函数使用：收转/反向减速度rad/s²
+#define GOTO_WACC           1.5f  // 仅回位函数使用：转向加速度rad/s²
+#define GOTO_WDEC           2.0f  // 仅回位函数使用：收转/反向减速度rad/s²
 
 //-------------------------------------------------------------------------------------------------------------------
 //  @brief              根据本拍时间限制转速向目标值变化
@@ -890,8 +889,6 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
     }
     uint32_t t0 = HAL_GetTick();
     uint32_t t_last = t0;
-    float last_x = ops_x, last_y = ops_y; // 最近一次有位移的位置，mm
-    uint32_t pos_time = t0;              // 位置变化超过1mm后刷新
     uint8_t failed = 0;
 
     // ==================== 2. 每拍梯形速度、横向P和角度PD ====================
@@ -913,28 +910,6 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
         {
             failed = 1;
             break;
-        }
-        // 长段只按沿固定路线向目标推进刷新计时；横向纠偏/晃动不能掩盖前进轴停计数。
-        float along_progress = (ops_x - last_x) * ux + (ops_y - last_y) * uy;
-        float cmd_progress = lvx * (ux * cosf(ops_jiao) + uy * sinf(ops_jiao))
-                                 + lvy * (-ux * sinf(ops_jiao) + uy * cosf(ops_jiao));
-        if (along_progress > 1.0f)
-        {
-            last_x = ops_x; last_y = ops_y;
-            pos_time = HAL_GetTick();
-        }
-        // 长段还没到线、上拍沿线命令超过10RPM等效值，超过GOTO_POS_WAIT_MS
-        // 仍未向目标推进时按position_stalled退出。
-        // 原地自转、到线补角和低平移指令不按这一条件判断卡住。
-        else if (move && at_line == 0 && cmd_progress > 10.0f * mm_rpm &&
-                 HAL_GetTick() - pos_time >= GOTO_POS_WAIT_MS)
-        {
-            failed = 1;
-            break;
-        }
-        else if (cmd_progress <= 10.0f * mm_rpm)
-        {
-            pos_time = HAL_GetTick();
         }
         float dx = tx - ops_x; // 场地X方向剩余误差mm
         float dy = ty - ops_y; // 场地Y方向剩余误差mm
@@ -1299,24 +1274,34 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
 }
 
 // 动态抓取回位由定位轮询推进。
-#define BACK_VMAX       100.0f  // 回位速度上限（RPM）
-#define BACK_ACC       300.0f  // 回位加减速度（RPM/s）
-#define BACK_DRIVE_ACC 160U    // 驱动器斜坡档位
+#define BACK_VMAX       120.0f  // 回位速度上限（RPM）
+#define BACK_ACC       360.0f  // 回位加减速度（RPM/s）
 #define BACK_MOVING     1U
 #define BACK_SETTLING   2U
 #define BACK_DONE       3U
 #define BACK_FAILED     4U
 #define BACK_POLL_MS    5U
+#define BACK_WMAX       0.65f
+#define BACK_YAW_TOL    2.0f
+#define BACK_RATE_TOL   0.08f
+#define BACK_XY_TOL     12.0f
+#define BACK_SETTLED_YAW_TOL 2.5f
+#define BACK_SETTLED_XY_TOL  15.0f
+#define BACK_SETTLE_MS  250U
+#define BACK_TIMEOUT_MS 22000U
 
 typedef struct
 {
     uint8_t state, move, slow, dao;
-    float tx, ty, thdeg, ux, uy, v, wr_cmd, lvx, lvy, last_x, last_y;
-    uint32_t t0, t_last, pos_time, settle_ms, poll_ms;
+    float tx, ty, thdeg, ux, uy, v, wr_cmd;
+    uint32_t t0, t_last, settle_ms, poll_ms, arrive_since;
 } back_move_t;
 
 static back_move_t back_move;
 static uint8_t back_poll_busy;
+/* 1 start feedback, 2 motion feedback, 3 timeout,
+   5 stopped feedback, 6 externally cancelled, 7 wheel enable send failed. */
+volatile uint8_t base_dbg_back_reason;
 
 //-------------------------------------------------------------------------------------------------------------------
 //  @brief              取消正在执行的异步回位
@@ -1329,6 +1314,7 @@ static void back_motion_cancel(void)
     if (back_move.state == BACK_MOVING || back_move.state == BACK_SETTLING)
     {
         back_move.state = BACK_FAILED;
+        if (!base_dbg_back_reason) base_dbg_back_reason = 6U;
     }
 }
 
@@ -1340,6 +1326,8 @@ static void back_motion_cancel(void)
 //------------------------------------------------------------------------------------------------------------------
 static void back_motion_finish(uint8_t arrived)
 {
+    /* Internal stop must not be interpreted as an external cancellation. */
+    back_move.state = BACK_DONE;
     Motor_Stop();
     if (arrived)
     {
@@ -1361,41 +1349,55 @@ static void back_motion_finish(uint8_t arrived)
 //------------------------------------------------------------------------------------------------------------------
 static void back_motion_step(void)
 {
-    // 进入停稳阶段后保持停车，只等惯性消散并检查航向反馈。
+    // Keep the wheels stopped and verify actual heading and angular rate
+    // before handing the chassis over to the raised tower.
     if (back_move.state == BACK_SETTLING)
     {
-        if (HAL_GetTick() - back_move.settle_ms < 200U)
+        float gyro;
+        const float head = head0 + yaw_rel();
+        const uint32_t now = HAL_GetTick();
+        if (!yaw_rate_cached(&gyro))
         {
-            return;
-        }
-        get_yaw_rel();
-    base_dbg_yaw = (uint32_t)yaw_ready;
-    { float rr; base_dbg_rate_ok = (uint32_t)(yaw_rate_cached(&rr) ? 1 : 0); }
-        if (base_motion_ready() == 0)
-        {
+            base_dbg_back_reason = 5U;
             back_motion_finish(0);
             return;
         }
-        head_deg = head0 + yaw_rel();
-        if (head_deg >= 360.0f)
+        if (now - back_move.t0 >= BACK_TIMEOUT_MS)
         {
-            head_deg -= 360.0f;
+            base_dbg_back_reason = 3U;
+            back_motion_finish(0);
+            return;
         }
-        if (head_deg < 0.0f)
+        /* Hysteresis prevents wheel quantization and small settling drift
+           from repeatedly re-entering the low-speed position loop. */
+        if (fabsf(ang_norm(back_move.thdeg - head)) > BACK_SETTLED_YAW_TOL ||
+            hypotf(back_move.tx - ops_x, back_move.ty - ops_y) > BACK_SETTLED_XY_TOL)
         {
-            head_deg += 360.0f;
+            back_move.state = BACK_MOVING;
+            back_move.move = 0U;
+            back_move.wr_cmd = 0.0f;
+            back_move.arrive_since = 0U;
+            back_move.t_last = now;
+            return;
         }
+        if (fabsf(gyro) > BACK_RATE_TOL)
+            back_move.settle_ms = now;
+        if (now - back_move.settle_ms < BACK_SETTLE_MS) return;
+        head_deg = head;
+        if (head_deg >= 360.0f) head_deg -= 360.0f;
+        if (head_deg < 0.0f) head_deg += 360.0f;
+        base_dbg_back_reason = 0U;
         back_move.state = BACK_DONE;
         return;
     }
     const float mm_rpm = wheel_perim / 60.0f;
     const float kp = GOTO_KPXY * mm_rpm;
-    const float kw = GOTO_KPW;
-    const float kd = GOTO_KDW;
+    const float kw = 3.0f;
+    const float kd = 0.75f;
     const float vmax = BACK_VMAX * mm_rpm;
-    const float wmax = GOTO_WMAX;
+    const float wmax = BACK_WMAX;
     const float accel = BACK_ACC * mm_rpm;
-    const float end = GOTO_END_V * mm_rpm;
+    const float end = 8.0f * mm_rpm;
 
     uint32_t now = HAL_GetTick();
     uint32_t dt = now - back_move.t_last;
@@ -1404,28 +1406,15 @@ static void back_motion_step(void)
     float gyro;
     if (yaw_rate_cached(&gyro) == 0)
     {
+        base_dbg_back_reason = 2U;
         back_motion_finish(0);
         return;
     }
-    if (HAL_GetTick() - back_move.t0 >= GOTO_TIMEOUT_MS)
+    if (HAL_GetTick() - back_move.t0 >= BACK_TIMEOUT_MS)
     {
+        base_dbg_back_reason = 3U;
         back_motion_finish(0);
         return;
-    }
-    if (fabsf(ops_x - back_move.last_x) + fabsf(ops_y - back_move.last_y) > 1.0f)
-    {
-        back_move.last_x = ops_x; back_move.last_y = ops_y;
-        back_move.pos_time = HAL_GetTick();
-    }
-    else if (back_move.move && fabsf(back_move.lvx) + fabsf(back_move.lvy) > 10.0f * mm_rpm &&
-             HAL_GetTick() - back_move.pos_time >= GOTO_POS_WAIT_MS)
-    {
-        back_motion_finish(0);
-        return;
-    }
-    else if (fabsf(back_move.lvx) + fabsf(back_move.lvy) <= 10.0f * mm_rpm)
-    {
-        back_move.pos_time = HAL_GetTick();
     }
     float dx = back_move.tx - ops_x;
     float dy = back_move.ty - ops_y;
@@ -1433,12 +1422,9 @@ static void back_motion_step(void)
     float dist = sqrtf(dx * dx + dy * dy);
     float rem = dx * back_move.ux + dy * back_move.uy;  // 沿固定行驶方向的剩余距离；横向误差不参与判停
 
-    // 长段到终点线停车；小段另外检查角度。
-    if (back_move.move && rem <= GOTO_STOP_MM)
-    {
-        back_motion_finish(1);
-        return;
-    }
+    // Finish with closed-loop close-range positioning and heading correction.
+    if (back_move.move && rem <= 18.0f)
+        back_move.move = 0U;
 
     // ---------- 2.1 梯形沿线速度，横向独立纠偏 ----------
     float ex = dx * cosf(h) + dy * sinf(h);
@@ -1541,11 +1527,19 @@ static void back_motion_step(void)
     {
         wr = -wmax;
     }
-    if (back_move.move)            // 小段/原地转向已有四轮斜坡，不再叠加
+    if (!back_move.move)
     {
-        back_move.wr_cmd = turn_speed_step(back_move.wr_cmd, wr, (float)dt * 0.001f);
-        wr = back_move.wr_cmd;
+        vx = fmaxf(-45.0f, fminf(45.0f, vx));
+        vy = fmaxf(-45.0f, fminf(45.0f, vy));
+        if (dist <= BACK_XY_TOL) vx = vy = 0.0f;
     }
+    if (angle <= BACK_YAW_TOL)
+        wr = fabsf(gyro) <= BACK_RATE_TOL ? 0.0f : -0.75f * gyro;
+    else if (fabsf(gyro) < BACK_RATE_TOL && fabsf(wr) < 0.12f && wr * werr > 0.0f)
+        wr = copysignf(0.12f, werr);
+    wr = fmaxf(-BACK_WMAX, fminf(BACK_WMAX, wr));
+    back_move.wr_cmd = turn_speed_step(back_move.wr_cmd, wr, (float)dt * 0.001f);
+    wr = back_move.wr_cmd;
 
     // ---------- 2.4 原库函数发送；正常平移只有一层软件速度规划 ----------
     if (back_move.move)
@@ -1562,27 +1556,23 @@ static void back_motion_step(void)
             back_move.v = vmax;
         }
     }
-    car_vel_out(vx, vy, wr, back_move.move == 0, BACK_DRIVE_ACC);
-    back_move.lvx = vx;
-    back_move.lvy = vy;
+    /* Use the same drive mode as stage-three tracking. The software ramps
+       already shape both translation and yaw. */
+    car_vel_out(vx, vy, wr, 1U, drive_acc);
 
     // ---------- 2.5 小段/原地转向判断；正常平移已在本拍开头判断终点线 ----------
-    if (back_move.move == 0)
+    if (!back_move.move && dist <= BACK_XY_TOL && fabsf(werr) <= BACK_YAW_TOL &&
+        fabsf(gyro) <= BACK_RATE_TOL && fabsf(wr) <= 0.03f)
     {
-        if (dist < 15.0f && fabsf(werr) < 3.0f)
-        {
-            back_move.dao++;
-        }
-        else
-        {
-            back_move.dao = 0;
-        }
-        if (back_move.dao >= 20)
+        if (!back_move.arrive_since) back_move.arrive_since = now;
+        if (now - back_move.arrive_since >= 180U)
         {
             back_motion_finish(1);
             return;
         }
     }
+    else
+        back_move.arrive_since = 0U;
 }
 
 //-------------------------------------------------------------------------------------------------------------------
@@ -1624,12 +1614,22 @@ uint8_t goto_xy_back_start(float tx, float ty, float thdeg)
         return 0;
     }
     memset(&back_move, 0, sizeof(back_move));
+    base_dbg_back_reason = 0U;
     float start_rate;
     yaw_rel();
     if (yaw_ready == 0 || yaw_rate_cached(&start_rate) == 0)
     {
+        base_dbg_back_reason = 1U;
         Motor_Stop();
         return 0;
+    }
+    /* Pickup ends with four immediate stops. Restore the wheel enables
+       before handing the drives their first return velocity packet. */
+    if (!Motor_Enable())
+    {
+        base_dbg_back_reason = 7U;
+        back_move.state = BACK_FAILED;
+        return 0U;
     }
     if (thdeg > 360.0f)
     {
@@ -1655,9 +1655,6 @@ uint8_t goto_xy_back_start(float tx, float ty, float thdeg)
     }
     back_move.t0 = HAL_GetTick();
     back_move.t_last = back_move.t0;
-    back_move.pos_time = back_move.t0;
-    back_move.last_x = ops_x;
-    back_move.last_y = ops_y;
     back_move.poll_ms = back_move.t0 - BACK_POLL_MS;
     back_move.state = BACK_MOVING;
     back_motion_poll();

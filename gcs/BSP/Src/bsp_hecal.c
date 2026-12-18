@@ -1,5 +1,6 @@
 #include "Base_motor.h"   /* base_control / Motor_* 原型 */
 #include "bsp_hecal.h"
+#include "bsp_vision.h"
 #include "bsp_raw_track.h"
 extern volatile int16_t vision_raw_dx;
 extern volatile int16_t vision_raw_dy;
@@ -119,7 +120,7 @@ static void hec_send_report(void)
     f[21] = sum;
     f[22] = 0x77;
 
-    (void)HAL_UART_Transmit(&huart4, f, HEC_LEN_REPORT, 50);
+    (void)BSP_VISION_Transmit(f, HEC_LEN_REPORT, 50);
     hecal_dbg_reports++;
 }
 
@@ -598,7 +599,7 @@ void BSP_HECAL_Tick(void)
             if (was_busy && !busy)
             {
                 uint8_t f[4] = {0x66, 0x38, 0x38, 0x77};
-                (void)HAL_UART_Transmit(&huart4, f, 4, 10);
+                (void)BSP_VISION_Transmit(f, 4, 10);
             }
             was_busy = busy;
         }

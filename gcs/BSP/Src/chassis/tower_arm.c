@@ -125,7 +125,7 @@ void tower_arm_claw_jiao(void)
 //------------------------------------------------------------------------------------------------------------------*/
 void tower_arm_claw_jiao_close(void)
 {
-    bus_servo_move_angle(CLAW_BUS_ID, 137.0f, 50);
+    bus_servo_move(CLAW_BUS_ID, CLAW_CLOSE_POS, 50U);
 }
 
 /*-------------------------------------------------------------------------------------------------------------------
@@ -135,7 +135,7 @@ void tower_arm_claw_jiao_close(void)
 //------------------------------------------------------------------------------------------------------------------*/
 void tower_arm_claw_dynamic_close(void)
 {
-    bus_servo_move_angle(CLAW_BUS_ID, 137.0f, DYNAMIC_CLAW_CLOSE_MS);
+    bus_servo_move(CLAW_BUS_ID, CLAW_CLOSE_POS, DYNAMIC_CLAW_CLOSE_MS);
 }
 
 /*-------------------------------------------------------------------------------------------------------------------

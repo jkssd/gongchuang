@@ -2,8 +2,10 @@
 #include "usart.h"
 #include "stm32f4xx_hal.h"
 #include "cmsis_os2.h"
+#if !CLAW_TX_ONLY
 #include "FreeRTOS.h"
 #include "task.h"
+#endif
 
 /* 幻尔串行总线舵机指令号 */
 #define BUS_CMD_MOVE_TIME_WRITE    1    /* 立即在指定时间内转到目标位置 */
@@ -11,6 +13,80 @@
 #define BUS_CMD_LOAD_OR_UNLOAD     31   /* 上/卸力矩 */
 
 #define BUS_POS_INVALID   (-9999)      /* 读取失败返回值（正常位置0~1000不会到这） */
+
+volatile uint32_t claw_bus_dbg_tx_ok, claw_bus_dbg_tx_fail, claw_bus_dbg_close_tx;
+volatile uint32_t claw_bus_dbg_dma_timeouts;
+volatile uint8_t claw_bus_dbg_last_status, claw_bus_dbg_last_command;
+volatile uint16_t claw_bus_dbg_last_position;
+static volatile uint8_t claw_tx_active;
+static uint32_t claw_next_tx_ms;
+#define CLAW_BUS_GAP_MS 10U
+
+static void bus_servo_delay(uint32_t ms)
+{
+    if (osKernelGetState() == osKernelRunning) osDelay(ms);
+    else HAL_Delay(ms);
+}
+
+/* A complete DMA packet is clocked out by USART6 even when FreeRTOS switches
+   tasks. Wait only for local DMA+UART TX completion, never for servo RX. */
+static HAL_StatusTypeDef bus_servo_dma_packet(uint8_t *frame, uint16_t size)
+{
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (claw_tx_active)
+    {
+        __set_PRIMASK(primask);
+        return HAL_BUSY;
+    }
+    claw_tx_active = 1U;
+    __set_PRIMASK(primask);
+
+    while ((int32_t)(HAL_GetTick() - claw_next_tx_ms) < 0)
+        bus_servo_delay(1U);
+
+    HAL_StatusTypeDef status = HAL_UART_Transmit_DMA(&huart6, frame, size);
+    if (status == HAL_OK)
+    {
+        const uint32_t started = HAL_GetTick();
+        while (huart6.gState != HAL_UART_STATE_READY && HAL_GetTick() - started < 20U)
+            bus_servo_delay(1U);
+        if (huart6.gState != HAL_UART_STATE_READY)
+        {
+            (void)HAL_UART_AbortTransmit(&huart6);
+            ++claw_bus_dbg_dma_timeouts;
+            status = HAL_TIMEOUT;
+        }
+        else if (huart6.ErrorCode != HAL_UART_ERROR_NONE)
+            status = HAL_ERROR;
+    }
+    claw_next_tx_ms = HAL_GetTick() + CLAW_BUS_GAP_MS;
+    claw_tx_active = 0U;
+    return status;
+}
+
+static uint8_t bus_servo_transmit(uint8_t *frame, uint16_t size)
+{
+    for (uint8_t attempt = 0U; attempt < 3U; ++attempt)
+    {
+        HAL_StatusTypeDef status = bus_servo_dma_packet(frame, size);
+        claw_bus_dbg_last_status = (uint8_t)status;
+        claw_bus_dbg_last_command = frame[4];
+        if (status == HAL_OK)
+        {
+            ++claw_bus_dbg_tx_ok;
+            if (frame[4] == BUS_CMD_MOVE_TIME_WRITE)
+            {
+                claw_bus_dbg_last_position = (uint16_t)(frame[5] | ((uint16_t)frame[6] << 8));
+                if (claw_bus_dbg_last_position == CLAW_CLOSE_POS) ++claw_bus_dbg_close_tx;
+            }
+            return 1U;
+        }
+        ++claw_bus_dbg_tx_fail;
+        if (attempt < 2U) bus_servo_delay(5U);
+    }
+    return 0U;
+}
 
 //-------------------------------------------------------------------------------------------------------------------
 //  @brief              计算总线舵机数据校验字节
@@ -34,7 +110,7 @@ static uint8_t bus_checksum(uint8_t *p, uint8_t n)
 //  @param             ms 舵机运动时长（ms）
 //  @Sample usage:     bus_servo_move(id, pos, ms);
 //------------------------------------------------------------------------------------------------------------------
-void bus_servo_move(uint8_t id, uint16_t pos, uint16_t ms)
+uint8_t bus_servo_move(uint8_t id, uint16_t pos, uint16_t ms)
 {
     uint8_t buf[10];
 
@@ -54,7 +130,7 @@ void bus_servo_move(uint8_t id, uint16_t pos, uint16_t ms)
     buf[8] = (uint8_t)(ms >> 8);
     buf[9] = bus_checksum(&buf[2], 7);
 
-    HAL_UART_Transmit(&huart6, buf, 10, 50);
+    return bus_servo_transmit(buf, sizeof(buf));
 }
 
 //-------------------------------------------------------------------------------------------------------------------
@@ -65,7 +141,7 @@ void bus_servo_move(uint8_t id, uint16_t pos, uint16_t ms)
 //  @param             ms 舵机运动时长（ms）
 //  @Sample usage:     bus_servo_move_angle(id, angle, ms);
 //------------------------------------------------------------------------------------------------------------------
-void bus_servo_move_angle(uint8_t id, float angle, uint16_t ms)
+uint8_t bus_servo_move_angle(uint8_t id, float angle, uint16_t ms)
 {
     if (angle < 0.0f)
     {
@@ -77,7 +153,7 @@ void bus_servo_move_angle(uint8_t id, float angle, uint16_t ms)
     }
 
     uint16_t pos = (uint16_t)(angle * 1000.0f / 240.0f + 0.5f);   /* 角度→pos，四舍五入 */
-    bus_servo_move(id, pos, ms);
+    return bus_servo_move(id, pos, ms);
 }
 
 //-------------------------------------------------------------------------------------------------------------------
@@ -87,7 +163,7 @@ void bus_servo_move_angle(uint8_t id, float angle, uint16_t ms)
 //  @param             on 0为卸力，非0为加载力矩
 //  @Sample usage:     bus_servo_load(id, on);
 //------------------------------------------------------------------------------------------------------------------
-void bus_servo_load(uint8_t id, uint8_t on)
+uint8_t bus_servo_load(uint8_t id, uint8_t on)
 {
     uint8_t buf[7];
 
@@ -99,7 +175,7 @@ void bus_servo_load(uint8_t id, uint8_t on)
     buf[5] = on ? 1 : 0;
     buf[6] = bus_checksum(&buf[2], 4);
 
-    HAL_UART_Transmit(&huart6, buf, 7, 50);
+    return bus_servo_transmit(buf, sizeof(buf));
 }
 
 //-------------------------------------------------------------------------------------------------------------------
@@ -110,6 +186,10 @@ void bus_servo_load(uint8_t id, uint8_t on)
 //------------------------------------------------------------------------------------------------------------------
 int16_t bus_servo_read_pos(uint8_t id)
 {
+#if CLAW_TX_ONLY
+    (void)id;
+    return BUS_POS_INVALID;
+#else
     uint8_t tx[6];
     uint8_t rx[8];
 
@@ -161,6 +241,7 @@ int16_t bus_servo_read_pos(uint8_t id)
     }
     if (scheduler_running) (void)xTaskResumeAll();
     return position;
+#endif
 }
 
 //-------------------------------------------------------------------------------------------------------------------
@@ -192,7 +273,5 @@ void claw_bus_init(void)
     {
         return;
     }
-    inited = 1;
-
-    bus_servo_load(CLAW_BUS_ID, 1);         /* 上电上力矩：在物理原位锁住，避免复位掉力矩张嘴 */
+    inited = bus_servo_load(CLAW_BUS_ID, 1); /* 上电上力矩：发送失败时仍允许重新初始化 */
 }

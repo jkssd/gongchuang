@@ -12,8 +12,8 @@
 
    ★ USART6 说明：
      gcs 的 CubeMX 工程原本没有 USART6，现已在 Core/Src/usart.c 中
-     加入 MX_USART6_UART_Init()（PC6=USART6_TX / PC7=USART6_RX，
-     115200 8N1），本模块直接复用该句柄。
+     加入 MX_USART6_UART_Init()（PC6=USART6_TX，115200 8N1）。
+     CLAW_TX_ONLY 控制是否启用 PC7 接收。
 
    ★ 与 bus_servo.c / servo.c 的关系：
      低层协议与 PWM 实现放在 BSP/Src/chassis/bus_servo.c 与 servo.c
@@ -40,14 +40,15 @@ void car_zhuan_pan(int32_t slot);
 /* 夹爪三态（与原工程 tower_task.c 的 claw_set / claw_set_jiao 一致） */
 #define CLAW_ANGLE_OPEN    120.0f   /* 张开 */
 #define CLAW_ANGLE_RELEASE     128.0f
-#define CLAW_ANGLE_CLOSE   138.0f   /* 合拢 */
+#define CLAW_ANGLE_CLOSE   (CLAW_CLOSE_POS * 0.24f) /* 合拢，舵机原始位置 620 */
 #define CLAW_ANGLE_JIAO    95.0f    /* 动态抓取预备角 */
 #define CLAW_ANGLE_IDENTIFY 40.0f   /* 识别姿态（摄像头看远） */
 
 void claw_release_small(void);
 void claw_set_open(void);      /* 张爪 */
 extern volatile float claw_dbg_close_angle;
-void claw_start_close(void);
+uint8_t claw_start_close(void);
+uint8_t claw_send_close(void);
 uint8_t claw_close_confirmed(void);
 uint8_t claw_grip_contact_detected(void);
 void claw_set_close(void);     /* 合爪 */

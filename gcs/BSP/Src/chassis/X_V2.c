@@ -1,4 +1,5 @@
 #include "X_V2.h"
+#include "cmsis_os2.h"
 
 /**********************************************************
 ***	Emm_V5.0步进闭环控制例程
@@ -12,6 +13,8 @@
 __IO uint16_t mmcl_len = 0, mmcl_buf[MMCL_LEN] = {0};
 // 多机包发送累计计数：ok仅表示HAL接受；fail包含等待超时和HAL拒绝。
 __IO uint32_t motor_tx_ok = 0, motor_tx_fail = 0, motor_tx_wait = 0;
+static uint32_t motor_mmcl_next_ms;
+#define WHEEL_MMCL_GAP_MS 5U
 
 // 假设细分值为 16（可通过 Emm_V5_Modify_MicroStep 修改）
 #define MICRO_STEP 16
@@ -155,6 +158,12 @@ void Emm_V5_Multi_Motor_Cmd(uint8_t addr)
             mmcl_len = 0;
             return;
         }
+        /* Wait for the previous packet and its drive acknowledgements. */
+        while ((int32_t)(HAL_GetTick() - motor_mmcl_next_ms) < 0)
+        {
+            if (osKernelGetState() == osKernelRunning) osDelay(1U);
+            else HAL_Delay(1U);
+        }
         uint32_t start = HAL_GetTick();
         while (huart5.gState != HAL_UART_STATE_READY && (HAL_GetTick() - start) < 30) { }
         if (huart5.gState != HAL_UART_STATE_READY)
@@ -186,6 +195,7 @@ void Emm_V5_Multi_Motor_Cmd(uint8_t addr)
 		if (HAL_UART_Transmit_DMA(&huart5, (uint8_t *)cmd, j) == HAL_OK)
 		{
 			motor_tx_ok++;
+            motor_mmcl_next_ms = HAL_GetTick() + WHEEL_MMCL_GAP_MS;
 		}
 		else
 		{

@@ -20,6 +20,9 @@ extern volatile uint32_t app_dbg_transfer_warning_mask, app_dbg_transfer_recheck
 extern volatile uint8_t app_dbg_transfer_warn13_mask, app_dbg_transfer_warn13_axis;
 extern volatile uint32_t app_dbg_transfer_gap_ms;
 extern volatile uint8_t app_dbg_transfer_vision_target;
+/* 0=三帧实测，1=部分历史帧，2=历史最佳姿态，3=料盘标定姿态，
+   4=历史模型预测，5=总超时位置。 */
+extern volatile uint8_t app_dbg_transfer_pick_fallback;
 extern volatile uint8_t app_dbg_transfer_ring_reply;
 #endif
 

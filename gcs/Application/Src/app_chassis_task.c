@@ -1588,7 +1588,10 @@ void APP_NavTask(void *argument)
             const unsigned axis = app_dbg_transfer_warning_axis;
             unsigned code = app_dbg_transfer_warning;
             const char *status = stage == 9U ? "DONE" :
-                                 step == 1U ? "PICK" : step == 2U ? "PLACE" :
+                                 step == 1U ? (app_dbg_transfer_pick_fallback == 5U ? "PICK TIME" :
+                                               app_dbg_transfer_pick_fallback == 3U ? "PICK NOM" :
+                                               app_dbg_transfer_pick_fallback ? "PICK HIST" : "PICK") :
+                                 step == 2U ? "PLACE" :
                                  step == 4U ? "RETURN" : step == 5U ? "RETRIEVE" :
                                  step == 6U ? "TRAY" : step == 7U ? "PICK ALIGN" : "TRANSFER";
             if (waiting && code == 7U && axis >= 1U && axis <= 3U)

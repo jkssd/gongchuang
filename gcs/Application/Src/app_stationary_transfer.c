@@ -30,7 +30,8 @@
 #define TRANSFER_TRAY_SETTLE_MS 800U
 #define TRAY_PICK_WINDOW_PX       8.0f
 #define TRAY_PICK_FRAME_AGREE_PX  4.0f
-#define TRAY_PICK_OBSERVE_MS   2500U
+#define TRAY_PICK_OBSERVE_MS   1000U
+#define TRAY_PICK_TOTAL_MS     5000U
 #define TRAY_PICK_BASE_PROBE_DEG  1.5f
 #define TRAY_PICK_PUSH_PROBE_DEG  8.0f
 #define TRAY_PICK_BASE_RANGE_DEG  4.0f
@@ -102,6 +103,7 @@ volatile uint32_t app_dbg_transfer_gap_ms;
 volatile float app_dbg_transfer_axis_target, app_dbg_transfer_axis_actual;
 volatile float app_dbg_transfer_lift_target;
 volatile uint8_t app_dbg_transfer_vision_target, app_dbg_transfer_vision_found;
+volatile uint8_t app_dbg_transfer_pick_fallback;
 volatile uint8_t app_dbg_transfer_ring_reply;
 static float limit(float value, float min, float max)
 {
@@ -617,63 +619,72 @@ typedef struct {
     uint8_t centered;
 } tray_pick_observation_t;
 
-/* 每次平面动作停止后，等待指定颜色的三个新鲜、稳定且一致的实测圆心。 */
-static uint8_t observe_tray_pick(uint8_t color, tray_pick_observation_t *out)
+typedef struct {
+    float d, q, error;
+} tray_pick_history_t;
+
+/* 同一姿态下保留有效观测，漏帧或未识别帧不会清除历史。
+   优先取三帧中值，连续丢帧时可使用已取得的一到两帧。 */
+static uint8_t observe_tray_pick(uint32_t align_started, tray_pick_observation_t *out)
 {
     float xs[3], ys[3];
     uint8_t count = 0U;
     BSP_VISION_Poll();
-    BSP_VISION_ExpectRawColor(color);
+    BSP_VISION_ExpectRawColor(BSP_VISION_RAW_NEAREST);
     const uint32_t start = HAL_GetTick();
     uint32_t request = start - 500U, last = start;
-    while (HAL_GetTick() - start < TRAY_PICK_OBSERVE_MS)
+    while (HAL_GetTick() - start < TRAY_PICK_OBSERVE_MS &&
+           HAL_GetTick() - align_started < TRAY_PICK_TOTAL_MS)
     {
         const uint32_t now = HAL_GetTick();
         if (now - request >= 500U)
         {
-            BSP_VISION_RawWatchV(color);
+            BSP_VISION_RawWatchV(BSP_VISION_RAW_NEAREST);
             request = now;
         }
         BSP_VISION_Poll();
         if (vision_raw_new)
         {
             vision_raw_new = 0U;
-            if (!vision_raw_found || !vision_raw_has_uv || vision_raw_aux_prediction ||
-                (int32_t)(vision_raw_rx_ms - start) < 0 ||
-                HAL_GetTick() - vision_raw_rx_ms >= TRANSFER_FRAME_MS ||
-                abs(vision_raw_du) > 4 || abs(vision_raw_dv) > 4)
-            {
-                count = 0U;
-            }
-            else
+            if (vision_raw_found && vision_raw_has_uv && !vision_raw_aux_prediction &&
+                (int32_t)(vision_raw_rx_ms - start) >= 0 &&
+                HAL_GetTick() - vision_raw_rx_ms < TRANSFER_FRAME_MS &&
+                abs(vision_raw_du) <= 4 && abs(vision_raw_dv) <= 4)
             {
                 app_dbg_transfer_vision_found = 1U;
                 const float x = vision_raw_dx, y = vision_raw_dy;
-                if (count && (now - last >= TRANSFER_FRAME_MS ||
-                              fabsf(x-xs[0]) > TRAY_PICK_FRAME_AGREE_PX ||
-                              fabsf(y-ys[0]) > TRAY_PICK_FRAME_AGREE_PX))
-                    count = 0U;
-                xs[count] = x;
-                ys[count++] = y;
-                last = now;
-                if (count == 3U)
+                const uint8_t agrees = !count ||
+                    (fabsf(x-xs[0]) <= TRAY_PICK_FRAME_AGREE_PX &&
+                     fabsf(y-ys[0]) <= TRAY_PICK_FRAME_AGREE_PX);
+                if (agrees || count == 1U)
                 {
-                    out->x = median3(xs);
-                    out->y = median3(ys);
-                    out->centered = 1U;
-                    for (uint8_t i = 0U; i < 3U; ++i)
-                    {
-                        if (fabsf(xs[i]) > TRAY_PICK_WINDOW_PX || fabsf(ys[i]) > TRAY_PICK_WINDOW_PX)
-                            out->centered = 0U;
-                    }
-                    return 1U;
+                    if (!agrees) count = 0U;
+                    xs[count] = x;
+                    ys[count++] = y;
+                    last = now;
+                    if (count == 3U) break;
                 }
             }
         }
+        if (count && now-last >= TRANSFER_FRAME_MS) break;
         osDelay(10U);
     }
-    app_dbg_transfer_fault = app_dbg_transfer_vision_found ? 8U : 4U;
-    return 0U;
+    if (!count) return 0U;
+    out->x = count == 3U ? median3(xs) : xs[0];
+    out->y = count == 3U ? median3(ys) : ys[0];
+    if (count == 2U)
+    {
+        out->x = .5f*(xs[0]+xs[1]);
+        out->y = .5f*(ys[0]+ys[1]);
+    }
+    out->centered = 1U;
+    for (uint8_t i = 0U; i < count; ++i)
+    {
+        if (fabsf(xs[i]) > TRAY_PICK_WINDOW_PX || fabsf(ys[i]) > TRAY_PICK_WINDOW_PX)
+            out->centered = 0U;
+    }
+    if (count < 3U) app_dbg_transfer_pick_fallback = 1U;
+    return count;
 }
 
 static uint8_t tray_pick_move(float d, float q, const transfer_motion_t *motion)
@@ -681,33 +692,82 @@ static uint8_t tray_pick_move(float d, float q, const transfer_motion_t *motion)
     if (motion == &fixed_motion)
     {
         if (!fixed_send(d, q, 1U)) return 0U;
-        tower_planar_wait_delay(HAL_GetTick());
+    }
+    else if (!start_planar(d, q, motion, 1U)) return 0U;
+    tower_planar_wait_delay(HAL_GetTick());
+    return 1U;
+}
+
+static void remember_tray_pick(tray_pick_history_t *best, float d, float q,
+                               const tray_pick_observation_t *observation)
+{
+    const float error = hypotf(observation->x, observation->y);
+    if (error < best->error)
+    {
+        best->d = d;
+        best->q = q;
+        best->error = error;
+    }
+}
+
+/* 圆心历史与观测时的平面姿态绑定。探测动作后完全失去目标时，
+   回到本次取料中实测误差最小的位置，再继续下降取料。 */
+static uint8_t tray_pick_time_for_move(uint32_t started)
+{
+    if (HAL_GetTick()-started < TRAY_PICK_TOTAL_MS-TL_PLANAR_DELAY_MS) return 1U;
+    app_dbg_transfer_pick_fallback = 5U;
+    return 0U;
+}
+
+static uint8_t resume_tray_pick(float d, float q, const tray_pick_history_t *best,
+                               const transfer_motion_t *motion, uint32_t started)
+{
+    if (HAL_GetTick()-started >= TRAY_PICK_TOTAL_MS)
+    {
+        app_dbg_transfer_pick_fallback = 5U;
         return 1U;
     }
-    return move_planar(d, q, motion, 1U);
+    app_dbg_transfer_pick_fallback = 2U;
+    if (fabsf(d-best->d) < .1f && fabsf(q-best->q) < .5f) return 1U;
+    if (!tray_pick_time_for_move(started)) return 1U;
+    return tray_pick_move(best->d, best->q, motion);
 }
 
 /* 料盘姿态与地面手眼标定姿态不同。只在需要修正时，用两次小幅
    实测位移求出当前姿态的像素/角度雅可比矩阵，再闭环校正。 */
-static uint8_t align_tray_pick(uint8_t color, const transfer_motion_t *motion)
+static uint8_t align_tray_pick(const transfer_motion_t *motion)
 {
     tray_pick_observation_t initial, base_probe, current;
     float d = pick.d, q = pick.q;
+    const uint32_t started = HAL_GetTick();
     app_dbg_transfer_step = 7U;
-    app_dbg_transfer_vision_target = color;
+    app_dbg_transfer_vision_target = BSP_VISION_RAW_NEAREST;
     app_dbg_transfer_vision_found = 0U;
+    app_dbg_transfer_pick_fallback = 0U;
     app_dbg_transfer_lift_target = 0.0f;
-    if (!observe_tray_pick(color, &initial)) return 0U;
+    if (!observe_tray_pick(started, &initial))
+    {
+        /* 本次尚无任何历史，沿用原先的料盘标定角取料。 */
+        app_dbg_transfer_pick_fallback = 3U;
+        return 1U;
+    }
     if (initial.centered) return 1U;
+    tray_pick_history_t best = {d, q, hypotf(initial.x, initial.y)};
 
+    if (!tray_pick_time_for_move(started)) return 1U;
     d += TRAY_PICK_BASE_PROBE_DEG;
-    if (!tray_pick_move(d, q, motion) || !observe_tray_pick(color, &base_probe)) return 0U;
+    if (!tray_pick_move(d, q, motion)) return 0U;
+    if (!observe_tray_pick(started, &base_probe)) return resume_tray_pick(d, q, &best, motion, started);
     if (base_probe.centered) return 1U;
+    remember_tray_pick(&best, d, q, &base_probe);
 
     /* 从料盘标定角向伸出方向探测，始终保留现有收缩上限。 */
+    if (!tray_pick_time_for_move(started)) return 1U;
     q -= TRAY_PICK_PUSH_PROBE_DEG;
-    if (!tray_pick_move(d, q, motion) || !observe_tray_pick(color, &current)) return 0U;
+    if (!tray_pick_move(d, q, motion)) return 0U;
+    if (!observe_tray_pick(started, &current)) return resume_tray_pick(d, q, &best, motion, started);
     if (current.centered) return 1U;
+    remember_tray_pick(&best, d, q, &current);
 
     const float jdx = (base_probe.x-initial.x)/TRAY_PICK_BASE_PROBE_DEG;
     const float jdy = (base_probe.y-initial.y)/TRAY_PICK_BASE_PROBE_DEG;
@@ -716,25 +776,37 @@ static uint8_t align_tray_pick(uint8_t color, const transfer_motion_t *motion)
     const float det = jdx*jqy-jqx*jdy;
     const float d_norm = hypotf(jdx,jdy), q_norm = hypotf(jqx,jqy);
     if (d_norm < 1.0f || q_norm < .25f || fabsf(det) < .2f*d_norm*q_norm)
-    {
-        app_dbg_transfer_fault = 5U;
-        return 0U;
-    }
+        return resume_tray_pick(d, q, &best, motion, started);
 
     for (uint8_t i = 0U; i < TRAY_PICK_MAX_CORRECTIONS; ++i)
     {
+        if (!tray_pick_time_for_move(started)) return 1U;
         const float next_d = limit(d + limit((-current.x*jqy+current.y*jqx)/det, -1.0f, 1.0f),
                                    pick.d-TRAY_PICK_BASE_RANGE_DEG, pick.d+TRAY_PICK_BASE_RANGE_DEG);
         const float next_q = limit(q + limit((current.x*jdy-current.y*jdx)/det, -8.0f, 8.0f),
                                    pick.q-TRAY_PICK_PUSH_RANGE_DEG, pick.q);
         if (fabsf(next_d-d) < .1f && fabsf(next_q-q) < .5f) break;
-        if (!tray_pick_move(next_d, next_q, motion) || !observe_tray_pick(color, &current)) return 0U;
+        if (!tray_pick_move(next_d, next_q, motion)) return 0U;
+        tray_pick_observation_t observed;
+        if (!observe_tray_pick(started, &observed))
+        {
+            /* 本次指令的预测圆心已由实测历史算出，丢帧时允许按该结果取料。 */
+            const float px = current.x+jdx*(next_d-d)+jqx*(next_q-q);
+            const float py = current.y+jdy*(next_d-d)+jqy*(next_q-q);
+            if (fabsf(px) <= TRAY_PICK_WINDOW_PX && fabsf(py) <= TRAY_PICK_WINDOW_PX)
+            {
+                app_dbg_transfer_pick_fallback = 4U;
+                return 1U;
+            }
+            return resume_tray_pick(next_d, next_q, &best, motion, started);
+        }
+        current = observed;
         if (current.centered) return 1U;
         d = next_d;
         q = next_q;
+        remember_tray_pick(&best, d, q, &current);
     }
-    app_dbg_transfer_fault = 5U;
-    return 0U;
+    return resume_tray_pick(d, q, &best, motion, started);
 }
 
 static uint8_t select_tray(uint8_t ring)
@@ -768,9 +840,10 @@ static void index_tray_above_clearance(int32_t position, void *context)
     index->started = HAL_GetTick();
 }
 
-static uint8_t pick_material(uint8_t color, uint32_t tray_started,
-                             uint8_t tray_ring, const transfer_motion_t *motion)
+static uint8_t pick_material(uint32_t tray_started, uint8_t tray_ring,
+                             const transfer_motion_t *motion)
 {
+    app_dbg_transfer_pick_fallback = 0U;
     if (!move_lift(0.0f, motion) || !start_planar(pick.d, pick.q, motion, 1U)) return 0U;
     const uint32_t sent_at = HAL_GetTick();
     if (tray_ring)
@@ -784,7 +857,7 @@ static uint8_t pick_material(uint8_t color, uint32_t tray_started,
     claw_set_open();
 #endif
     osDelay(TRANSFER_SETTLE_MS);
-    if (!align_tray_pick(color, motion)) return 0U;
+    if (!align_tray_pick(motion)) return 0U;
     BSP_VISION_Idle();
     app_dbg_transfer_step = 1U;
     app_dbg_transfer_lift_target = pick.s;
@@ -837,7 +910,7 @@ static uint8_t run_transfer(const uint8_t colors[3], const uint8_t rings[3],
         app_dbg_transfer_step = 1U;
         /* In processing, index the next slot during the raised return to the tray. */
         const uint8_t tray_ring = retrieve && i > 0U ? rings[i] : 0U;
-        if (!pick_material(colors[i], tray_started, tray_ring, motion)) goto failed;
+        if (!pick_material(tray_started, tray_ring, motion)) goto failed;
 
         app_dbg_transfer_step = 2U;
         const transfer_pose_t place = rings_pose[rings[i] - 1U];
@@ -1110,6 +1183,7 @@ uint8_t APP_StationaryTransfer_RunFixed(const uint8_t colors[3], const uint8_t r
         const transfer_pose_t *place = &rings_pose[ring - 1U];
         app_dbg_transfer_cycle = i + 1U;
         app_dbg_transfer_step = 1U;
+        app_dbg_transfer_pick_fallback = 0U;
         fixed_lift(0.0f, NULL, NULL);
         if (!fixed_send(pick.d, pick.q, 1U)) goto failed;
         const uint32_t sent_at = HAL_GetTick();
@@ -1120,7 +1194,7 @@ uint8_t APP_StationaryTransfer_RunFixed(const uint8_t colors[3], const uint8_t r
         fixed_open();
 #endif
         osDelay(TRANSFER_SETTLE_MS);
-        if (!align_tray_pick(colors[i], &fixed_motion))
+        if (!align_tray_pick(&fixed_motion))
         {
             fixed_warning(app_dbg_transfer_fault, 0U, 0U);
             goto failed;

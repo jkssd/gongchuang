@@ -11,6 +11,8 @@
 
 #if APP_STAGE4_TRANSFER_ENABLE
 #define TRANSFER_AXIS_WAIT_MS 5000U
+#define TRANSFER_AXIS_FEEDBACK_GAP_MS 150U  /* warn on a feedback gap */
+#define TRANSFER_AXIS_LINK_LOST_MS   1100U  /* neither read path works */
 #define TRANSFER_VISION_MS   30000U
 #define TRANSFER_SETTLE_MS    100U
 #define TRANSFER_FRAME_MS     350U
@@ -25,37 +27,82 @@
 #define TRANSFER_PLACE_REACQUIRE_MS 1500U
 #define TRANSFER_PICK_HISTORY_MS 1500U
 #define TRANSFER_PICK_HISTORY_JUMP_PX 12.0f
-#define TRANSFER_PLANAR_CMD_GAP_MS 25U
 #define TRANSFER_TRAY_SETTLE_MS 800U
+#define TRAY_PICK_WINDOW_PX       8.0f
+#define TRAY_PICK_FRAME_AGREE_PX  4.0f
+#define TRAY_PICK_OBSERVE_MS   2500U
+#define TRAY_PICK_BASE_PROBE_DEG  1.5f
+#define TRAY_PICK_PUSH_PROBE_DEG  8.0f
+#define TRAY_PICK_BASE_RANGE_DEG  4.0f
+#define TRAY_PICK_PUSH_RANGE_DEG 18.0f
+#define TRAY_PICK_MAX_CORRECTIONS 8U
+/* Use the existing raised position until an intermediate clearance is measured. */
+#define TRANSFER_TRAY_CLEARANCE_LIFT_DEG 0.0f
 #define TRANSFER_INITIAL_POSE_READ_MS 1200U
-#define TRANSFER_RING3_VIEW_PUSH_DEG 8.0f
-
+#define PLACE_COARSE_D_DEG     5.0f
+#define PLACE_COARSE_Q_DEG     8.0f
+#define PLACE_COARSE_STABLE_DEG 0.30f
 typedef struct {
     float d;
     float s;
     float q;
 } transfer_pose_t;
 
+typedef struct {
+    uint16_t rotation_rpm, tray_rotation_rpm, push_rpm, lift_rpm;
+    uint8_t acceleration;
+    uint8_t timed_planar;
+} transfer_motion_t;
+
 static const transfer_pose_t pick = {
     TL_PICK_BASE_DEG, TL_PICK_LIFT_DEG, TL_PICK_PUSH_DEG
 };
 static const transfer_pose_t rings_pose[3] = {
-    { 45.2f, 1512.0f, 149.6f },
-    {  0.0f, 1486.9f, TL_QIANHOU_STOW_DEG },
-    {-41.7f, 1512.0f, 216.7f }
+    { 42.00f, 1560.00f, 130.00f },
+    {  1.00f, 1560.00f, 292.00f },
+    {-42.0f, 1560.00f, 198.00f },
 };
 
 volatile uint8_t app_dbg_transfer_cycle, app_dbg_transfer_step;
 /* 1..3 axis, 4 no target, 5 correction limit, 6 claw, 7 UART,
-   8 alignment timeout, 10 tray PWM, 11 initial pose read. */
+   8 alignment timeout, 10 tray PWM, 11 initial pose read.
+   13 feedback. */
 volatile uint8_t app_dbg_transfer_fault;
+volatile uint8_t app_dbg_transfer_feedback_axis;
+volatile uint8_t app_dbg_transfer_warning, app_dbg_transfer_wait;
+volatile uint8_t app_dbg_transfer_warning_axis;
+volatile uint32_t app_dbg_transfer_warning_mask, app_dbg_transfer_rechecks;
+
+static void fixed_warning(uint8_t code, uint8_t axis, uint8_t waiting)
+{
+    /* Count failed actuator requests here. Encoder transactions count
+       when completed, including a timeout, in transfer_position(). */
+    if (waiting && !axis) ++app_dbg_transfer_rechecks;
+    app_dbg_transfer_warning_mask |= 1UL << code;
+    app_dbg_transfer_warning_axis = axis;
+    app_dbg_transfer_warning = code;
+    app_dbg_transfer_wait = waiting;
+}
+
+/* Keep the historical warning mask. Once real position checks succeed,
+   clear the active feedback warning so the screen reflects recovery. */
+static void fixed_feedback_confirmed(void)
+{
+    if ((app_dbg_transfer_warning >= 1U && app_dbg_transfer_warning <= 3U) ||
+        app_dbg_transfer_warning == 7U || app_dbg_transfer_warning == 13U)
+    {
+        app_dbg_transfer_warning = 0U;
+        app_dbg_transfer_warning_axis = 0U;
+    }
+    app_dbg_transfer_wait = 0U;
+}
+/* Mask bits 0..2 = base, lift, push. Keep the largest gap of this batch. */
+volatile uint8_t app_dbg_transfer_warn13_mask, app_dbg_transfer_warn13_axis;
+volatile uint32_t app_dbg_transfer_gap_ms;
 volatile float app_dbg_transfer_axis_target, app_dbg_transfer_axis_actual;
 volatile float app_dbg_transfer_lift_target;
 volatile uint8_t app_dbg_transfer_vision_target, app_dbg_transfer_vision_found;
 volatile uint8_t app_dbg_transfer_ring_reply;
-
-extern volatile uint8_t ttl_mmcl_tx_status;
-
 static float limit(float value, float min, float max)
 {
     return fminf(max, fmaxf(min, value));
@@ -67,81 +114,191 @@ static float median3(const float samples[3])
                  fminf(fmaxf(samples[0], samples[1]), samples[2]));
 }
 
-static uint8_t move_lift(float degrees)
+static void warn_feedback(uint8_t addr, uint32_t gap)
+{
+    if (!app_dbg_transfer_wait) fixed_warning(13U, addr, 0U);
+    app_dbg_transfer_warn13_mask |= (uint8_t)(1U << (addr - 1U));
+    if (gap > app_dbg_transfer_gap_ms || !app_dbg_transfer_warn13_axis)
+    {
+        app_dbg_transfer_warn13_axis = addr;
+        app_dbg_transfer_gap_ms = gap;
+    }
+}
+
+static int32_t transfer_position(uint8_t addr, uint32_t last_feedback)
+{
+    uint8_t from_status = 0U;
+    const int32_t position = TTL_read_transfer_pos(addr, &from_status);
+    const uint32_t gap = HAL_GetTick() - last_feedback;
+    if (app_dbg_transfer_wait) ++app_dbg_transfer_rechecks;
+    /* A validated 0x43 response is a fresh encoder sample as well.
+       Its source is counted in the motor driver diagnostics. */
+    if (gap > TRANSFER_AXIS_FEEDBACK_GAP_MS)
+        warn_feedback(addr, gap);
+    return position;
+}
+
+static uint8_t link_lost(uint8_t addr)
+{
+    app_dbg_transfer_feedback_axis = addr;
+    app_dbg_transfer_fault = 7U;
+    return 0U;
+}
+
+static uint8_t move_lift_poll(float degrees, const transfer_motion_t *motion,
+                              void (*poll)(int32_t, void *), void *context)
 {
     app_dbg_transfer_axis_target = degrees;
-    if (tower_lift_move_calibrated(degrees)) return 1U;
+    if (tower_lift_move_calibrated_with_poll(degrees, motion->lift_rpm, poll, context))
+        return 1U;
     app_dbg_transfer_fault = TOWER_AXIS_ADDR_SHENG;
     app_dbg_transfer_axis_actual = tower_axis_read_deg(TOWER_AXIS_ADDR_SHENG);
     return 0U;
 }
 
-static float read_initial_axis(uint8_t addr)
+static uint8_t move_lift(float degrees, const transfer_motion_t *motion)
+{
+    return move_lift_poll(degrees, motion, NULL, NULL);
+}
+
+static float read_initial_axis(uint8_t addr, uint8_t fixed_angles)
 {
     const uint32_t started = HAL_GetTick();
     do
     {
-        const float degrees = tower_axis_read_deg(addr);
-        if (isfinite(degrees)) return degrees;
-        osDelay(20U);
-    } while (HAL_GetTick() - started < TRANSFER_INITIAL_POSE_READ_MS);
+        const float degrees = fixed_angles ?
+            tower_axis_position_to_deg(addr, transfer_position(addr, started)) :
+            tower_axis_read_deg(addr);
+        if (isfinite(degrees))
+        {
+            if (fixed_angles) app_dbg_transfer_wait = 0U;
+            return degrees;
+        }
+        if (fixed_angles && HAL_GetTick() - started >= TRANSFER_INITIAL_POSE_READ_MS)
+            fixed_warning(11U, addr, 1U);
+        osDelay(fixed_angles && app_dbg_transfer_wait ? 80U : 20U);
+    } while (fixed_angles || HAL_GetTick() - started < TRANSFER_INITIAL_POSE_READ_MS);
     return NAN;
 }
 
+/* Original sequential checks for the other transfer modes. */
 static uint8_t wait_axis(uint8_t addr, float target, float tolerance)
 {
     uint32_t start = HAL_GetTick();
+    uint32_t last_feedback = start;
     uint8_t stable = 0U;
     float previous = NAN;
     app_dbg_transfer_axis_target = target;
+    app_dbg_transfer_axis_actual = NAN;
     osDelay(55U);
     while (HAL_GetTick() - start < TRANSFER_AXIS_WAIT_MS)
     {
-        float actual = tower_axis_read_deg(addr);
-        app_dbg_transfer_axis_actual = actual;
-        if (isfinite(actual) && fabsf(actual - target) <= tolerance &&
-            isfinite(previous) && fabsf(actual - previous) <= 0.30f)
+        const uint32_t sample_started = HAL_GetTick();
+        const int32_t position = addr == TOWER_AXIS_ADDR_QIANHOU
+            ? tower_qianhou_read_position() : TTL_read_pos(addr);
+        const float actual = tower_axis_position_to_deg(addr, position);
+        const uint32_t now = HAL_GetTick();
+        if (now - last_feedback > TRANSFER_AXIS_FEEDBACK_GAP_MS)
         {
-            if (++stable >= 2U) return 1U;
-        }
-        else
-        {
+            warn_feedback(addr, now - last_feedback);
             stable = 0U;
+            previous = NAN;
         }
-        previous = actual;
-        osDelay(25U);
+        if (isfinite(actual))
+        {
+            app_dbg_transfer_axis_actual = actual;
+            last_feedback = now;
+            if (fabsf(actual - target) <= tolerance && isfinite(previous) &&
+                fabsf(actual - previous) <= PLACE_COARSE_STABLE_DEG)
+            {
+                if (++stable >= 2U) return 1U;
+            }
+            else
+            {
+                stable = 0U;
+            }
+            previous = actual;
+        }
+        const uint32_t elapsed = HAL_GetTick() - sample_started;
+        if (elapsed < TL_AXIS_POSITION_POLL_MS)
+            osDelay(TL_AXIS_POSITION_POLL_MS - elapsed);
     }
+    if (HAL_GetTick() - last_feedback >= TRANSFER_AXIS_LINK_LOST_MS)
+        return link_lost(addr);
     app_dbg_transfer_fault = addr;
     return 0U;
 }
 
-static uint8_t move_planar(float d, float q)
+/* Use the same setpoint for the motor packet and the encoder check.
+   Only explicit tray moves can exceed the ring/stow command limit. */
+static float planar_push_target(float q, uint8_t to_tray)
 {
-    ttl_mmcl_len = 0U;
+    return limit(q, TL_QIANHOU_HOME_DEG,
+                 to_tray ? TL_TRAY_PUSH_DEG : TL_QIANHOU_STOW_DEG);
+}
+
+static uint8_t send_planar(float d, float q, const transfer_motion_t *motion, uint8_t to_tray)
+{
+    q = planar_push_target(q, to_tray);
     /* Motor direction and 5x rotation scale match tower_dizuo_tongshi(). */
-    TTL_Emm_V5_MMCL_Pos_Control_Angle(TOWER_AXIS_ADDR_DIZUO, d >= 0.0f,
-                                     350U, 200U, 5.0f * fabsf(d), true, false);
-    TTL_Emm_V5_Multi_Motor_Cmd(0U);
-    if (ttl_mmcl_tx_status != HAL_OK)
+    const ttl_position_command_t commands[2] = {
+        {TOWER_AXIS_ADDR_DIZUO, d >= 0.0f,
+         to_tray ? motion->tray_rotation_rpm : motion->rotation_rpm,
+         motion->acceleration, 5.0f * fabsf(d), true},
+        {TOWER_AXIS_ADDR_QIANHOU, 0U, motion->push_rpm,
+         motion->acceleration, q, true}
+    };
+    return TTL_EmmV5_SendPositionBatch(commands, 2U);
+}
+
+static uint8_t start_planar(float d, float q, const transfer_motion_t *motion, uint8_t to_tray)
+{
+    if (send_planar(d, q, motion, to_tray)) return 1U;
+    app_dbg_transfer_fault = 7U;
+    return 0U;
+}
+
+static const transfer_motion_t fixed_motion = {
+    TL_VEL_DIZUO, TL_TRAY_RETURN_RPM, TL_VEL_QIANHOU, TL_VEL_SHENG, 240U, 1U
+};
+
+static uint8_t fixed_send(float d, float q, uint8_t tray)
+{
+    if (send_planar(d, q, &fixed_motion, tray)) return 1U;
+    /* An absolute command can be resent once after a local TX failure. */
+    fixed_warning(7U, 0U, 1U);
+    osDelay(50U);
+    if (send_planar(d, q, &fixed_motion, tray))
     {
-        app_dbg_transfer_fault = 7U;
-        return 0U;
+        app_dbg_transfer_warning = app_dbg_transfer_warning_axis = app_dbg_transfer_wait = 0U;
+        return 1U;
     }
-    osDelay(TRANSFER_PLANAR_CMD_GAP_MS);
-    TTL_Emm_V5_MMCL_Pos_Control_Angle(TOWER_AXIS_ADDR_QIANHOU, 0U,
-                                     230U, 200U, q, true, false);
-    TTL_Emm_V5_Multi_Motor_Cmd(0U);
-    if (ttl_mmcl_tx_status != HAL_OK)
+    app_dbg_transfer_fault = 7U;
+    fixed_warning(7U, 0U, 0U);
+    return 0U;
+}
+
+static uint8_t wait_planar(float d, float q, uint8_t to_tray,
+                           const transfer_motion_t *motion, uint32_t sent_at)
+{
+    if (motion->timed_planar)
     {
-        app_dbg_transfer_fault = 7U;
-        return 0U;
+        tower_planar_wait_delay(sent_at);
+        return 1U;
     }
-    return wait_axis(TOWER_AXIS_ADDR_DIZUO, d, 5.0f) &&
-           wait_axis(TOWER_AXIS_ADDR_QIANHOU, q, 8.0f);
+    q = planar_push_target(q, to_tray);
+    return wait_axis(TOWER_AXIS_ADDR_DIZUO, d, PLACE_COARSE_D_DEG) &&
+           wait_axis(TOWER_AXIS_ADDR_QIANHOU, q, PLACE_COARSE_Q_DEG);
+}
+
+static uint8_t move_planar(float d, float q, const transfer_motion_t *motion, uint8_t to_tray)
+{
+    if (!start_planar(d, q, motion, to_tray)) return 0U;
+    return wait_planar(d, q, to_tray, motion, HAL_GetTick());
 }
 
 static uint8_t correct_planar(const transfer_pose_t *nominal, float *d, float *q,
-                              float x, float y)
+                              float x, float y, const transfer_motion_t *motion)
 {
     /* Inverse hand-eye Jacobian, with per-move and overall travel limits. */
     const float next_d = limit(*d + limit(-0.07066f * x + 0.00106f * y, -1.0f, 1.0f),
@@ -154,7 +311,7 @@ static uint8_t correct_planar(const transfer_pose_t *nominal, float *d, float *q
         app_dbg_transfer_fault = 5U;
         return 0U;
     }
-    if (!move_planar(next_d, next_q)) return 0U;
+    if (!move_planar(next_d, next_q, motion, 0U)) return 0U;
     *d = next_d;
     *q = next_q;
     return 1U;
@@ -288,7 +445,8 @@ static uint8_t estimate_place_center(const place_history_t *history, uint32_t no
     return 1U;
 }
 
-static uint8_t lower_and_align_place(const transfer_pose_t *nominal, uint8_t ring)
+static uint8_t lower_and_align_place(const transfer_pose_t *nominal, uint8_t ring,
+                                     const transfer_motion_t *motion)
 {
     const uint32_t began = HAL_GetTick();
     place_history_t history = {0};
@@ -302,7 +460,7 @@ static uint8_t lower_and_align_place(const transfer_pose_t *nominal, uint8_t rin
     BSP_VISION_Poll();
     vision_ring_new = 0U;
     collect_place_frame(-999999, &history);
-    if (!tower_lift_move_calibrated_with_poll(nominal->s, collect_place_frame, &history))
+    if (!tower_lift_move_calibrated_with_poll(nominal->s, motion->lift_rpm, collect_place_frame, &history))
     {
         app_dbg_transfer_fault = TOWER_AXIS_ADDR_SHENG;
         app_dbg_transfer_axis_actual = tower_axis_read_deg(TOWER_AXIS_ADDR_SHENG);
@@ -343,7 +501,7 @@ static uint8_t lower_and_align_place(const transfer_pose_t *nominal, uint8_t rin
                       fabsf(2.0f * vision_ring_dy - y) <= TRANSFER_PLACE_MAX_JUMP_PX) ||
                      now - history.last_target >= 180U)
             {
-                if (!correct_planar(nominal, &d, &q, x, y)) return 0U;
+                if (!correct_planar(nominal, &d, &q, x, y, motion)) return 0U;
                 goto pose_changed;
             }
         }
@@ -355,7 +513,7 @@ static uint8_t lower_and_align_place(const transfer_pose_t *nominal, uint8_t rin
             d = nominal->d + scan_d[search_step];
             q = fminf(TL_QIANHOU_STOW_DEG, nominal->q + scan_q[search_step]);
             ++search_step;
-            if (!move_planar(d, q)) return 0U;
+            if (!move_planar(d, q, motion, 0U)) return 0U;
             goto pose_changed;
         }
         osDelay(10U);
@@ -375,7 +533,7 @@ pose_changed:
 #endif
 
 static uint8_t align_pick(const transfer_pose_t *nominal, uint8_t target,
-                          uint8_t retain_history)
+                          uint8_t retain_history, const transfer_motion_t *motion)
 {
     float d = nominal->d, q = nominal->q;
     uint8_t stable = 0U, count = 0U, next = 0U, outside = 0U;
@@ -430,7 +588,7 @@ static uint8_t align_pick(const transfer_pose_t *nominal, uint8_t target,
             {
                 stable = 0U;
                 if (++outside < 2U && !retain_history) continue;
-                if (!correct_planar(nominal, &d, &q, x, y)) return 0U;
+                if (!correct_planar(nominal, &d, &q, x, y, motion)) return 0U;
                 count = next = outside = 0U;
                 osDelay(TRANSFER_SETTLE_MS);
                 BSP_VISION_Poll();
@@ -454,6 +612,131 @@ static uint8_t align_pick(const transfer_pose_t *nominal, uint8_t target,
     return 0U;
 }
 
+typedef struct {
+    float x, y;
+    uint8_t centered;
+} tray_pick_observation_t;
+
+/* 每次平面动作停止后，等待指定颜色的三个新鲜、稳定且一致的实测圆心。 */
+static uint8_t observe_tray_pick(uint8_t color, tray_pick_observation_t *out)
+{
+    float xs[3], ys[3];
+    uint8_t count = 0U;
+    BSP_VISION_Poll();
+    BSP_VISION_ExpectRawColor(color);
+    const uint32_t start = HAL_GetTick();
+    uint32_t request = start - 500U, last = start;
+    while (HAL_GetTick() - start < TRAY_PICK_OBSERVE_MS)
+    {
+        const uint32_t now = HAL_GetTick();
+        if (now - request >= 500U)
+        {
+            BSP_VISION_RawWatchV(color);
+            request = now;
+        }
+        BSP_VISION_Poll();
+        if (vision_raw_new)
+        {
+            vision_raw_new = 0U;
+            if (!vision_raw_found || !vision_raw_has_uv || vision_raw_aux_prediction ||
+                (int32_t)(vision_raw_rx_ms - start) < 0 ||
+                HAL_GetTick() - vision_raw_rx_ms >= TRANSFER_FRAME_MS ||
+                abs(vision_raw_du) > 4 || abs(vision_raw_dv) > 4)
+            {
+                count = 0U;
+            }
+            else
+            {
+                app_dbg_transfer_vision_found = 1U;
+                const float x = vision_raw_dx, y = vision_raw_dy;
+                if (count && (now - last >= TRANSFER_FRAME_MS ||
+                              fabsf(x-xs[0]) > TRAY_PICK_FRAME_AGREE_PX ||
+                              fabsf(y-ys[0]) > TRAY_PICK_FRAME_AGREE_PX))
+                    count = 0U;
+                xs[count] = x;
+                ys[count++] = y;
+                last = now;
+                if (count == 3U)
+                {
+                    out->x = median3(xs);
+                    out->y = median3(ys);
+                    out->centered = 1U;
+                    for (uint8_t i = 0U; i < 3U; ++i)
+                    {
+                        if (fabsf(xs[i]) > TRAY_PICK_WINDOW_PX || fabsf(ys[i]) > TRAY_PICK_WINDOW_PX)
+                            out->centered = 0U;
+                    }
+                    return 1U;
+                }
+            }
+        }
+        osDelay(10U);
+    }
+    app_dbg_transfer_fault = app_dbg_transfer_vision_found ? 8U : 4U;
+    return 0U;
+}
+
+static uint8_t tray_pick_move(float d, float q, const transfer_motion_t *motion)
+{
+    if (motion == &fixed_motion)
+    {
+        if (!fixed_send(d, q, 1U)) return 0U;
+        tower_planar_wait_delay(HAL_GetTick());
+        return 1U;
+    }
+    return move_planar(d, q, motion, 1U);
+}
+
+/* 料盘姿态与地面手眼标定姿态不同。只在需要修正时，用两次小幅
+   实测位移求出当前姿态的像素/角度雅可比矩阵，再闭环校正。 */
+static uint8_t align_tray_pick(uint8_t color, const transfer_motion_t *motion)
+{
+    tray_pick_observation_t initial, base_probe, current;
+    float d = pick.d, q = pick.q;
+    app_dbg_transfer_step = 7U;
+    app_dbg_transfer_vision_target = color;
+    app_dbg_transfer_vision_found = 0U;
+    app_dbg_transfer_lift_target = 0.0f;
+    if (!observe_tray_pick(color, &initial)) return 0U;
+    if (initial.centered) return 1U;
+
+    d += TRAY_PICK_BASE_PROBE_DEG;
+    if (!tray_pick_move(d, q, motion) || !observe_tray_pick(color, &base_probe)) return 0U;
+    if (base_probe.centered) return 1U;
+
+    /* 从料盘标定角向伸出方向探测，始终保留现有收缩上限。 */
+    q -= TRAY_PICK_PUSH_PROBE_DEG;
+    if (!tray_pick_move(d, q, motion) || !observe_tray_pick(color, &current)) return 0U;
+    if (current.centered) return 1U;
+
+    const float jdx = (base_probe.x-initial.x)/TRAY_PICK_BASE_PROBE_DEG;
+    const float jdy = (base_probe.y-initial.y)/TRAY_PICK_BASE_PROBE_DEG;
+    const float jqx = (base_probe.x-current.x)/TRAY_PICK_PUSH_PROBE_DEG;
+    const float jqy = (base_probe.y-current.y)/TRAY_PICK_PUSH_PROBE_DEG;
+    const float det = jdx*jqy-jqx*jdy;
+    const float d_norm = hypotf(jdx,jdy), q_norm = hypotf(jqx,jqy);
+    if (d_norm < 1.0f || q_norm < .25f || fabsf(det) < .2f*d_norm*q_norm)
+    {
+        app_dbg_transfer_fault = 5U;
+        return 0U;
+    }
+
+    for (uint8_t i = 0U; i < TRAY_PICK_MAX_CORRECTIONS; ++i)
+    {
+        const float next_d = limit(d + limit((-current.x*jqy+current.y*jqx)/det, -1.0f, 1.0f),
+                                   pick.d-TRAY_PICK_BASE_RANGE_DEG, pick.d+TRAY_PICK_BASE_RANGE_DEG);
+        const float next_q = limit(q + limit((current.x*jdy-current.y*jdx)/det, -8.0f, 8.0f),
+                                   pick.q-TRAY_PICK_PUSH_RANGE_DEG, pick.q);
+        if (fabsf(next_d-d) < .1f && fabsf(next_q-q) < .5f) break;
+        if (!tray_pick_move(next_d, next_q, motion) || !observe_tray_pick(color, &current)) return 0U;
+        if (current.centered) return 1U;
+        d = next_d;
+        q = next_q;
+    }
+    app_dbg_transfer_fault = 5U;
+    return 0U;
+}
+
 static uint8_t select_tray(uint8_t ring)
 {
     if (servo_tray_index(ring - 1U)) return 1U;
@@ -467,27 +750,45 @@ static void wait_tray(uint32_t started)
     if (elapsed < TRANSFER_TRAY_SETTLE_MS) osDelay(TRANSFER_TRAY_SETTLE_MS - elapsed);
 }
 
-static transfer_pose_t ring_approach(uint8_t ring)
+typedef struct {
+    uint8_t ring;
+    uint8_t attempted;
+    uint8_t ok;
+    uint32_t started;
+} tray_index_on_lift_t;
+
+static void index_tray_above_clearance(int32_t position, void *context)
 {
-    transfer_pose_t pose = rings_pose[ring - 1U];
-    if (ring == 3U) pose.q += TRANSFER_RING3_VIEW_PUSH_DEG;
-    return pose;
+    tray_index_on_lift_t *index = context;
+    const int32_t clearance = (int32_t)lroundf(
+        -TRANSFER_TRAY_CLEARANCE_LIFT_DEG * (65536.0f / 360.0f));
+    if (index->attempted || position == -999999 || position < clearance) return;
+    index->attempted = 1U;
+    index->ok = select_tray(index->ring);
+    index->started = HAL_GetTick();
 }
 
-static uint8_t pick_material(uint8_t color, uint8_t retain_history, uint32_t tray_started)
+static uint8_t pick_material(uint8_t color, uint32_t tray_started,
+                             uint8_t tray_ring, const transfer_motion_t *motion)
 {
-    if (!move_lift(0.0f) || !move_planar(pick.d, pick.q)) return 0U;
+    if (!move_lift(0.0f, motion) || !start_planar(pick.d, pick.q, motion, 1U)) return 0U;
+    const uint32_t sent_at = HAL_GetTick();
+    if (tray_ring)
+    {
+        if (!select_tray(tray_ring)) return 0U;
+        tray_started = HAL_GetTick();
+    }
+    if (!wait_planar(pick.d, pick.q, 1U, motion, sent_at)) return 0U;
     wait_tray(tray_started);
 #if APP_TRANSFER_CLAW_ENABLE
     claw_set_open();
 #endif
     osDelay(TRANSFER_SETTLE_MS);
-    BSP_VISION_Poll();
-    const transfer_pose_t scan = {pick.d, 0.0f, pick.q};
-    if (!align_pick(&scan, BSP_VISION_RAW_NEAREST, retain_history)) return 0U;
-    app_dbg_transfer_vision_target = color;
+    if (!align_tray_pick(color, motion)) return 0U;
+    BSP_VISION_Idle();
+    app_dbg_transfer_step = 1U;
     app_dbg_transfer_lift_target = pick.s;
-    if (!move_lift(pick.s)) return 0U;
+    if (!move_lift(pick.s, motion)) return 0U;
 #if APP_TRANSFER_CLAW_ENABLE
     claw_start_close();
     osDelay(400U);
@@ -497,22 +798,30 @@ static uint8_t pick_material(uint8_t color, uint8_t retain_history, uint32_t tra
         return 0U;
     }
 #endif
-    return move_lift(0.0f);
+    return move_lift(0.0f, motion);
 }
 
-uint8_t APP_StationaryTransfer_Run(const uint8_t colors[3], const uint8_t rings[3],
-                                  uint8_t retrieve)
+static uint8_t run_transfer(const uint8_t colors[3], const uint8_t rings[3],
+                            uint8_t retrieve)
 {
     app_dbg_transfer_fault = 0U;
+    app_dbg_transfer_feedback_axis = 0U;
+    app_dbg_transfer_warn13_mask = app_dbg_transfer_warn13_axis = 0U;
+    app_dbg_transfer_gap_ms = 0U;
+    const transfer_motion_t profile = {
+        TL_VEL_DIZUO, TL_TRAY_RETURN_RPM, TL_VEL_QIANHOU, TL_VEL_SHENG,
+        retrieve ? 240U : 200U, retrieve != 0U
+    };
+    const transfer_motion_t *motion = &profile;
     for (uint8_t i = 0U; i < 3U; ++i)
     {
         if (colors[i] < 1U || colors[i] > 6U || rings[i] < 1U || rings[i] > 3U)
             return 0U;
     }
     const transfer_pose_t initial = {
-        read_initial_axis(TOWER_AXIS_ADDR_DIZUO),
-        read_initial_axis(TOWER_AXIS_ADDR_SHENG),
-        read_initial_axis(TOWER_AXIS_ADDR_QIANHOU)
+        motion->timed_planar ? TL_BASE_HOME_DEG : read_initial_axis(TOWER_AXIS_ADDR_DIZUO, 0U),
+        read_initial_axis(TOWER_AXIS_ADDR_SHENG, 0U),
+        motion->timed_planar ? TL_QIANHOU_STOW_DEG : read_initial_axis(TOWER_AXIS_ADDR_QIANHOU, 0U)
     };
     if (!isfinite(initial.d) || !isfinite(initial.s) || !isfinite(initial.q))
     {
@@ -520,51 +829,58 @@ uint8_t APP_StationaryTransfer_Run(const uint8_t colors[3], const uint8_t rings[
         return 0U;
     }
     app_dbg_transfer_step = 1U;
-    if (!move_lift(0.0f) || !select_tray(rings[0])) goto failed;
+    if (!move_lift(0.0f, motion) || !select_tray(rings[0])) goto failed;
     uint32_t tray_started = HAL_GetTick();
     for (uint8_t i = 0U; i < 3U; ++i)
     {
         app_dbg_transfer_cycle = i + 1U;
         app_dbg_transfer_step = 1U;
-        if (!pick_material(colors[i], i == 2U, tray_started)) goto failed;
-        if (i + 1U < 3U)
+        /* In processing, index the next slot during the raised return to the tray. */
+        const uint8_t tray_ring = retrieve && i > 0U ? rings[i] : 0U;
+        if (!pick_material(colors[i], tray_started, tray_ring, motion)) goto failed;
+
+        app_dbg_transfer_step = 2U;
+        const transfer_pose_t place = rings_pose[rings[i] - 1U];
+        if (!move_planar(place.d, place.q, motion, 0U)) goto failed;
+#if APP_TRANSFER_PLACE_VISION_ENABLE
+        if (!lower_and_align_place(&place, rings[i], motion)) goto failed;
+#else
+        app_dbg_transfer_lift_target = place.s;
+        if (!move_lift(place.s, motion)) goto failed;
+#endif
+        if (!retrieve && i + 1U < 3U)
         {
             if (!select_tray(rings[i + 1U])) goto failed;
             tray_started = HAL_GetTick();
         }
-
-        app_dbg_transfer_step = 2U;
-        const transfer_pose_t place = ring_approach(rings[i]);
-        if (!move_planar(place.d, place.q)) goto failed;
-#if APP_TRANSFER_PLACE_VISION_ENABLE
-        if (!lower_and_align_place(&place, rings[i])) goto failed;
-#else
-        app_dbg_transfer_lift_target = place.s;
-        if (!move_lift(place.s)) goto failed;
-#endif
 #if APP_TRANSFER_CLAW_ENABLE
         claw_release_small();
         osDelay(400U);
 #endif
-        if (!move_lift(0.0f)) goto failed;
+        if (!move_lift(0.0f, motion)) goto failed;
     }
     /* Only the processing area requires retrieval in task order. */
+    if (retrieve)
+    {
+        if (!select_tray(rings[0])) goto failed;
+        tray_started = HAL_GetTick();
+    }
     for (uint8_t i = 0U; retrieve && i < 3U; ++i)
     {
         app_dbg_transfer_cycle = i + 1U;
         app_dbg_transfer_step = 5U;
-        const transfer_pose_t source = ring_approach(rings[i]);
-        if (!select_tray(rings[i])) goto failed;
-        tray_started = HAL_GetTick();
-        if (!move_planar(source.d, source.q)) goto failed;
+        const transfer_pose_t source = rings_pose[rings[i] - 1U];
+        if (!move_planar(source.d, source.q, motion, 0U)) goto failed;
 #if APP_TRANSFER_CLAW_ENABLE
         claw_set_open();
 #endif
         osDelay(TRANSFER_SETTLE_MS);
-        const transfer_pose_t scan = {source.d, 0.0f, source.q};
-        if (!align_pick(&scan, BSP_VISION_RAW_NEAREST, 1U)) goto failed;
+        {
+            const transfer_pose_t scan = {source.d, 0.0f, source.q};
+            if (!align_pick(&scan, BSP_VISION_RAW_NEAREST, 1U, motion)) goto failed;
+        }
         app_dbg_transfer_lift_target = source.s;
-        if (!move_lift(source.s)) goto failed;
+        if (!move_lift(source.s, motion)) goto failed;
 #if APP_TRANSFER_CLAW_ENABLE
         claw_start_close();
         osDelay(400U);
@@ -574,27 +890,306 @@ uint8_t APP_StationaryTransfer_Run(const uint8_t colors[3], const uint8_t rings[
             goto failed;
         }
 #endif
-        if (!move_lift(0.0f)) goto failed;
+        if (!move_lift(0.0f, motion)) goto failed;
         app_dbg_transfer_step = 6U;
-        if (!move_planar(pick.d, pick.q)) goto failed;
+        if (!move_planar(pick.d, pick.q, motion, 1U)) goto failed;
         wait_tray(tray_started);
-        if (!move_lift(pick.s)) goto failed;
+        if (!move_lift(pick.s, motion)) goto failed;
 #if APP_TRANSFER_CLAW_ENABLE
         claw_release_small();
         osDelay(400U);
 #endif
-        if (!move_lift(0.0f)) goto failed;
+        if (i + 1U < 3U)
+        {
+            tray_index_on_lift_t next = {rings[i + 1U], 0U, 0U, 0U};
+            app_dbg_transfer_axis_target = 0.0f;
+            if (!move_lift_poll(0.0f, motion, index_tray_above_clearance, &next))
+                goto failed;
+            /* Arrival may be reported before the final encoder sample reaches zero. */
+            if (!next.attempted)
+            {
+                if (!select_tray(next.ring)) goto failed;
+                next.ok = 1U;
+                next.started = HAL_GetTick();
+            }
+            if (!next.ok) goto failed;
+            tray_started = next.started;
+        }
+        else if (!move_lift(0.0f, motion)) goto failed;
     }
     app_dbg_transfer_step = 4U;
     BSP_VISION_Idle();
-    if (!move_planar(initial.d, limit(initial.q, 0.0f, TL_QIANHOU_STOW_DEG)) ||
-        !move_lift(fmaxf(0.0f, initial.s)))
+    if (!move_planar(initial.d, limit(initial.q, 0.0f, TL_QIANHOU_STOW_DEG), motion, 0U) ||
+        !move_lift(fmaxf(0.0f, initial.s), motion))
         goto failed;
     app_dbg_transfer_step = 3U;
     return 1U;
 
 failed:
     tower_lite_stop();
+    BSP_VISION_Idle();
+    return 0U;
+}
+
+uint8_t APP_StationaryTransfer_Run(const uint8_t colors[3], const uint8_t rings[3],
+                                  uint8_t retrieve)
+{
+    return run_transfer(colors, rings, retrieve);
+}
+
+/* Lift moves retain their own feedback and recovery. Planar moves in
+   stage 4 advance on the fixed delay after a successful send. */
+static void fixed_lift_check(float degrees, void (*poll)(int32_t, void *), void *context,
+                             uint8_t recovering)
+{
+    const uint8_t addr = TOWER_AXIS_ADDR_SHENG;
+    const int32_t target = (int32_t)lroundf(-degrees * (65536.0f / 360.0f));
+    uint8_t retried = 0U;
+    app_dbg_transfer_axis_target = degrees;
+    while (recovering || !tower_lift_move_monitored(degrees, fixed_motion.lift_rpm, poll, context,
+                                                    transfer_position))
+    {
+        recovering = 0U;
+        const uint8_t cause = tower_lift_fault;
+        const uint8_t comm = cause == 1U || cause == 2U;
+        if (cause == 2U) warn_feedback(addr, 0U);
+        fixed_warning(comm ? 7U : 2U, addr, 1U);
+        uint32_t last = HAL_GetTick();
+        int32_t first = -999999;
+        uint8_t stable = 0U;
+        for (;;)
+        {
+            osDelay(60U);
+            const int32_t pos = transfer_position(addr, last);
+            const uint32_t now = HAL_GetTick();
+            if (pos == -999999)
+            {
+                if (now - last >= TRANSFER_AXIS_LINK_LOST_MS) fixed_warning(7U, addr, 1U);
+                app_dbg_transfer_axis_actual = NAN;
+                stable = 0U;
+                continue;
+            }
+            if (now - last > TRANSFER_AXIS_FEEDBACK_GAP_MS) stable = 0U;
+            last = now;
+            if (app_dbg_transfer_warning == 7U) fixed_warning(2U, addr, 1U);
+            app_dbg_transfer_axis_actual = tower_axis_position_to_deg(addr, pos);
+            if (!stable || pos < first - 64 || pos > first + 64)
+            {
+                first = pos;
+                stable = 1U;
+                continue;
+            }
+            if (++stable < 4U) continue;
+            stable = 0U;
+            if (pos >= target - 2185 && pos <= target + 2185)
+            {
+                if (poll) poll(pos, context);
+                fixed_feedback_confirmed();
+                return;
+            }
+            /* A lost command may have stopped the lift part-way. Never
+               continuously drive a blocked axis or a drive reporting stall. */
+            if ((comm || cause == 4U) && !retried && TTL_EmmV5_DriveHealthy(addr))
+            {
+                retried = 1U;
+                break;
+            }
+        }
+    }
+    fixed_feedback_confirmed();
+}
+
+static void fixed_lift(float degrees, void (*poll)(int32_t, void *), void *context)
+{
+    fixed_lift_check(degrees, poll, context, 0U);
+}
+
+void APP_StationaryTransfer_VerifyTop(void)
+{
+    fixed_lift_check(0.0f, NULL, NULL, 1U);
+}
+
+static uint8_t fixed_planar(float d, float q, uint8_t tray)
+{
+    if (!fixed_send(d, q, tray)) return 0U;
+    tower_planar_wait_delay(HAL_GetTick());
+    return 1U;
+}
+
+static uint32_t fixed_tray(uint8_t ring)
+{
+    while (!servo_tray_index(ring - 1U))
+    {
+        fixed_warning(10U, 0U, 1U);
+        osDelay(100U);
+    }
+    app_dbg_transfer_wait = 0U;
+    return HAL_GetTick();
+}
+
+/* A tray retry must not block lift feedback inside its clearance callback. */
+static void fixed_index_at_top(int32_t position, void *context)
+{
+    tray_index_on_lift_t *next = context;
+    if (next->attempted || position < 0) return;
+    next->attempted = 1U;
+    next->ok = servo_tray_index(next->ring - 1U);
+    next->started = HAL_GetTick();
+    if (!next->ok) fixed_warning(10U, 0U, 0U);
+}
+
+#if APP_TRANSFER_CLAW_ENABLE
+static void fixed_open(void)
+{
+    while (!claw_try_open())
+    {
+        fixed_warning(6U, 0U, 1U);
+        osDelay(150U);
+    }
+    app_dbg_transfer_wait = 0U;
+}
+
+static void fixed_close(void)
+{
+    if (!claw_start_close()) fixed_warning(6U, 0U, 0U);
+    osDelay(400U);
+    while (!claw_close_confirmed())
+    {
+        /* Retry the same absolute close. Do not raise or pick again. */
+        fixed_warning(6U, 0U, 1U);
+        osDelay(250U);
+    }
+    app_dbg_transfer_wait = 0U;
+}
+#endif
+
+static uint8_t fixed_order_ok(const uint8_t *colors, const uint8_t *rings)
+{
+    if (!colors || !rings) return 0U;
+    for (uint8_t i = 0U; i < 3U; ++i)
+        if (colors[i] < 1U || colors[i] > 6U || rings[i] < 1U || rings[i] > 3U)
+            return 0U;
+    return rings[0] != rings[1] && rings[0] != rings[2] && rings[1] != rings[2];
+}
+
+uint8_t APP_StationaryTransfer_RunFixed(const uint8_t colors[3], const uint8_t rings[3])
+{
+    uint8_t defaults[3], slots[3];
+    app_dbg_transfer_fault = app_dbg_transfer_feedback_axis = 0U;
+    app_dbg_transfer_warning = app_dbg_transfer_wait = app_dbg_transfer_warning_axis = 0U;
+    app_dbg_transfer_warning_mask = app_dbg_transfer_rechecks = 0U;
+    app_dbg_transfer_warn13_mask = app_dbg_transfer_warn13_axis = 0U;
+    app_dbg_transfer_gap_ms = 0U;
+    app_dbg_transfer_cycle = 1U;
+    app_dbg_transfer_step = 0U;
+    if (!fixed_order_ok(colors, rings))
+    {
+        fixed_warning(29U, 0U, 1U);
+        BSP_VISION_LoadDefaultTask();
+        while (!BSP_VISION_GetTaskBatch(0U, defaults, slots) || !fixed_order_ok(defaults, slots))
+        {
+            BSP_VISION_Poll();
+            osDelay(50U);
+        }
+        colors = defaults;
+        rings = slots;
+        app_dbg_transfer_wait = 0U;
+    }
+    const transfer_pose_t initial = {
+        TL_BASE_HOME_DEG,
+        read_initial_axis(TOWER_AXIS_ADDR_SHENG, 1U),
+        TL_QIANHOU_STOW_DEG
+    };
+
+    app_dbg_transfer_step = 1U;
+    fixed_lift(0.0f, NULL, NULL);
+    uint32_t tray_started = fixed_tray(rings[0]);
+    for (uint8_t i = 0U; i < 3U; ++i)
+    {
+        const uint8_t ring = rings[i];
+        const transfer_pose_t *place = &rings_pose[ring - 1U];
+        app_dbg_transfer_cycle = i + 1U;
+        app_dbg_transfer_step = 1U;
+        fixed_lift(0.0f, NULL, NULL);
+        if (!fixed_send(pick.d, pick.q, 1U)) goto failed;
+        const uint32_t sent_at = HAL_GetTick();
+        if (i) tray_started = fixed_tray(ring);
+        tower_planar_wait_delay(sent_at);
+        wait_tray(tray_started);
+#if APP_TRANSFER_CLAW_ENABLE
+        fixed_open();
+#endif
+        osDelay(TRANSFER_SETTLE_MS);
+        if (!align_tray_pick(colors[i], &fixed_motion))
+        {
+            fixed_warning(app_dbg_transfer_fault, 0U, 0U);
+            goto failed;
+        }
+        BSP_VISION_Idle();
+        app_dbg_transfer_step = 1U;
+        app_dbg_transfer_lift_target = pick.s;
+        fixed_lift(pick.s, NULL, NULL);
+#if APP_TRANSFER_CLAW_ENABLE
+        fixed_close();
+#endif
+        fixed_lift(0.0f, NULL, NULL);
+
+        app_dbg_transfer_step = 2U;
+        if (!fixed_planar(place->d, place->q, 0U)) goto failed;
+        app_dbg_transfer_lift_target = place->s;
+        fixed_lift(place->s, NULL, NULL);
+#if APP_TRANSFER_CLAW_ENABLE
+        fixed_open();
+        osDelay(400U);
+#endif
+        fixed_lift(0.0f, NULL, NULL);
+    }
+
+    app_dbg_transfer_cycle = 1U;
+    app_dbg_transfer_step = 5U;
+    tray_started = fixed_tray(rings[0]);
+    for (uint8_t i = 0U; i < 3U; ++i)
+    {
+        const transfer_pose_t *source = &rings_pose[rings[i] - 1U];
+        app_dbg_transfer_cycle = i + 1U;
+        app_dbg_transfer_step = 5U;
+        if (!fixed_planar(source->d, source->q, 0U)) goto failed;
+#if APP_TRANSFER_CLAW_ENABLE
+        fixed_open();
+#endif
+        osDelay(TRANSFER_SETTLE_MS);
+        app_dbg_transfer_lift_target = source->s;
+        fixed_lift(source->s, NULL, NULL);
+#if APP_TRANSFER_CLAW_ENABLE
+        fixed_close();
+#endif
+        fixed_lift(0.0f, NULL, NULL);
+        app_dbg_transfer_step = 6U;
+        if (!fixed_planar(pick.d, pick.q, 1U)) goto failed;
+        wait_tray(tray_started);
+        fixed_lift(pick.s, NULL, NULL);
+#if APP_TRANSFER_CLAW_ENABLE
+        fixed_open();
+        osDelay(400U);
+#endif
+        if (i < 2U)
+        {
+            tray_index_on_lift_t next = {rings[i + 1U], 0U, 0U, 0U};
+            fixed_lift(0.0f, fixed_index_at_top, &next);
+            tray_started = next.ok ? next.started : fixed_tray(next.ring);
+        }
+        else fixed_lift(0.0f, NULL, NULL);
+    }
+    app_dbg_transfer_step = 4U;
+    BSP_VISION_Idle();
+    if (!fixed_planar(initial.d, initial.q, 0U)) goto failed;
+    fixed_lift(fmaxf(0.0f, initial.s), NULL, NULL);
+    app_dbg_transfer_step = 3U;
+    return 1U;
+
+failed:
+    tower_lite_stop();
+    BSP_VISION_Idle();
     return 0U;
 }
 #endif

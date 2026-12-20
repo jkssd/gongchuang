@@ -55,6 +55,18 @@ uint8_t BSP_VISION_Transmit(uint8_t *data, uint16_t size, uint32_t timeout_ms);
 /* 请求 MaixCAM 开始扫码：[66][01][00][CHK][77]（MODE_QR=1，原工程 identify_QR_code） */
 void BSP_VISION_RequestQR(void);
 void BSP_VISION_RequestRing2(void);
+/* 0x12: one image, bits 0..2 = measured slots. Signed 0.1 mm, right/down.
+   For R2-only packets, the unused R1 pair may carry the line angle in
+   0.1 degrees (right end lower is positive) and the measured center count.
+   Only the MapTask owns this mailbox during the stage 4 test. */
+typedef struct {
+    uint32_t rx_ms;
+    int16_t u10[3], v10[3];
+    int16_t line_tenths;
+    uint8_t mask, sequence, age_ms, line_count;
+} vision_pnp_t;
+void BSP_VISION_PnPBegin(void);
+uint8_t BSP_VISION_PnPRead(vision_pnp_t *out);
 void BSP_VISION_RequestRing(uint8_t ring);
 /* 放料对中：请求 MaixCAM 选最靠近手眼标定中心的圆环（不区分 circle1/2/3） */
 void BSP_VISION_RequestRingNearest(void);

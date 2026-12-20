@@ -503,7 +503,7 @@ void BSP_HECAL_OnFrame(const uint8_t *frame, uint8_t len)
                 hecal_cmd_qh += dqh;
                 /* 照搬原工程 tower_sheng/qianhou 的做法：
                    一次发整段，speed=1500 RPM、acc=240，梯形曲线由驱动器原生生成；
-                   两轴在同一帧 MMCL 里同拍启动。不再拆微步（微步会让驱动器每步起步刹车）。 */
+                   两轴逐帧启动，隔离 UART 回包。不再拆微步（微步会让驱动器每步起步刹车）。 */
                 ttl_mmcl_len = 0;
                 if (fabsf(ddz) > 0.01f)
                     TTL_Emm_V5_MMCL_Pos_Control_Angle(HEC_ADDR_DIZUO,
@@ -516,7 +516,6 @@ void BSP_HECAL_OnFrame(const uint8_t *frame, uint8_t len)
                 if (ttl_mmcl_len > 0U)
                 {
                     TTL_Emm_V5_Multi_Motor_Cmd(0);
-                    TTL_Emm_V5_Synchronous_motion(0);
                 }
                 wait_busy = 1U;      /* 等到位后回报（silk 提前释放由代理侧节拍控制） */
                 wait_t0 = HAL_GetTick();
@@ -589,9 +588,8 @@ void BSP_HECAL_Tick(void)
             b2 = gen_axis_tick(HEC_ADDR_QIANHOU, (float)GEN_TICK_MS / 1000.0f);
             if (ttl_mmcl_len > 0U)
             {
-                /* 一帧里带上所有轴：UART 异步多机，收到后同拍启动 */
+                /* 逐轴发送 MMCL 帧，每条指令收到即执行。 */
                 TTL_Emm_V5_Multi_Motor_Cmd(0);
-                TTL_Emm_V5_Synchronous_motion(0);
             }
             busy = (uint8_t)(b1 | b2);
             /* 曲线走完的瞬间回一帧 [66][38][38][77]，上位机收到再发下一段，

@@ -327,7 +327,11 @@ int32_t tower_deg_to_read(uint8_t addr, float deg)
 //------------------------------------------------------------------------------------------------------------------*/
 float tower_axis_read_deg(uint8_t addr)
 {
-    int32_t p = TTL_read_pos(addr);
+    return tower_axis_position_to_deg(addr, TTL_read_pos(addr));
+}
+
+float tower_axis_position_to_deg(uint8_t addr, int32_t p)
+{
     float deg;
     float steps_per_deg;
 
@@ -642,7 +646,6 @@ void tower_axis_dizuo_xian(float zhuan, float sheng, float hou, uint16_t ms, uin
         TTL_Emm_V5_Multi_Motor_Cmd(0);
     }
     base_pose_delay(5);
-    TTL_Emm_V5_Synchronous_motion(0);
 }
 
 /*-------------------------------------------------------------------------------------------------------------------
@@ -672,7 +675,6 @@ void tower_axis_dizuo_hou(float zhuan, float sheng, float hou, uint16_t ms, uint
         TTL_Emm_V5_Multi_Motor_Cmd(0);
     }
     base_pose_delay(5);
-    TTL_Emm_V5_Synchronous_motion(0);
 
     tower_axis_wait_mask(TA_WAIT_SHENG | TA_WAIT_QIANHOU, ms, silk);
 
@@ -720,7 +722,6 @@ void tower_axis_dizuo_sheng(float zhuan, float sheng, float hou, uint16_t ms, ui
         TTL_Emm_V5_Multi_Motor_Cmd(0);
     }
     base_pose_delay(5);
-    TTL_Emm_V5_Synchronous_motion(0);
 }
 
 /*-------------------------------------------------------------------------------------------------------------------
@@ -792,7 +793,6 @@ void tower_axis_sheng_hou(float zhuan, float sheng, float hou, uint16_t ms, uint
         TTL_Emm_V5_Multi_Motor_Cmd(0);
     }
     base_pose_delay(5);
-    TTL_Emm_V5_Synchronous_motion(0);
 
     tower_axis_wait_mask(TA_WAIT_DIZUO | TA_WAIT_QIANHOU, ms, silk);
 
@@ -843,7 +843,6 @@ void tower_axis_tongshi(float zhuan, float sheng, float hou)
         TTL_Emm_V5_Multi_Motor_Cmd(0);
     }
     base_pose_delay(5);
-    TTL_Emm_V5_Synchronous_motion(0);
 }
 
 
@@ -873,7 +872,6 @@ void tower_axis_tongshi_rel(float dzhuan, float dsheng, float dhou)
                                       false, false);
     TTL_Emm_V5_Multi_Motor_Cmd(0);
     base_pose_delay(5);
-    TTL_Emm_V5_Synchronous_motion(0);
 }
 /*-------------------------------------------------------------------------------------------------------------------
 //  @brief              同步发送塔吊三轴目标，供行驶时并行执行
@@ -902,7 +900,6 @@ void tower_axis_tongshi_start(float zhuan, float sheng, float hou)
         (zhuan >= 0 ? zhuan : -zhuan) * TA_DIZUO_FEN * TA_DIZUO_CHILUN, true, false);
     TTL_Emm_V5_Multi_Motor_Cmd(0);
     base_pose_delay(5);   /* 只等通信间隔，不等机械臂到位 */
-    TTL_Emm_V5_Synchronous_motion(0);
 }
 
 /*-------------------------------------------------------------------------------------------------------------------
@@ -931,7 +928,6 @@ void tower_axis_sheng_shou(float sheng, float hou, uint16_t ms, uint8_t silk)
         TTL_Emm_V5_Multi_Motor_Cmd(0);
     }
     base_pose_delay(5);
-    TTL_Emm_V5_Synchronous_motion(0);
     tower_axis_wait_mask(TA_WAIT_SHENG | TA_WAIT_QIANHOU, ms, silk);
 }
 
@@ -964,7 +960,6 @@ void tower_axis_sheng_shou_zhuan(float zhuan, float sheng, float hou, uint16_t m
         TTL_Emm_V5_Multi_Motor_Cmd(0);
     }
     base_pose_delay(5);
-    TTL_Emm_V5_Synchronous_motion(0);
 
     tower_axis_wait_mask(TA_WAIT_SHENG | TA_WAIT_QIANHOU, ms, silk);
 

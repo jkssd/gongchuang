@@ -39,6 +39,17 @@ static uint8_t yaw_bad = 0;                           // 连续陀螺仪跳变�
 static uint32_t yaw_last_ms;                         // 上次接受航向/重锚时刻，不随坏帧更新
 static volatile uint32_t zan_activity;                // 本窗口累计活动，饱和到检测门限
 static uint8_t ops_ready;
+static uint32_t dropped_windows;
+
+uint8_t ops_pose_fresh(void)
+{
+    return ops_ready && !yaw_bad && HAL_GetTick() - yaw_last_ms <= OPS_POSE_MAX_GAP_MS;
+}
+
+uint32_t ops_discontinuities(void)
+{
+    return dropped_windows;
+}
 
 //-------------------------------------------------------------------------------------------------------------------
 //  @brief              计算考虑 16 位回绕的编码器计数差
@@ -176,6 +187,7 @@ static void ops_drop_window(float xin_jiao, uint32_t now)
     du_cnt();
     zan_q = zan_c = 0;
     zan_activity = 0;
+    ++dropped_windows;
     jiu_jiao = ops_jiao = xin_jiao;
     __set_PRIMASK(irq_state);
     yaw_last_ms = now;

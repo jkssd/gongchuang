@@ -2,7 +2,6 @@
 #include "tower_axis.h"
 #include "X_V2_TLL.h"
 #include "cmsis_os2.h"
-#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -11,6 +10,7 @@
 
 /* Keep the existing ST-LINK probe layout: magic, D, S, Q, sample count. */
 volatile uint32_t tower_pose_probe[6] = {0xA5C3E1F3U};
+static int32_t motor_position[3];
 
 void APP_TowerMeasure_Run(void)
 {
@@ -23,13 +23,17 @@ void APP_TowerMeasure_Run(void)
 
     for (;;)
     {
-        const float angle[3] = {tower_axis_read_deg(TOWER_AXIS_ADDR_DIZUO),
-                                tower_axis_read_deg(TOWER_AXIS_ADDR_SHENG),
-                                tower_axis_read_deg(TOWER_AXIS_ADDR_QIANHOU)};
+        const int32_t position[3] = {TTL_read_pos(TOWER_AXIS_ADDR_DIZUO),
+                                     TTL_read_pos(TOWER_AXIS_ADDR_SHENG),
+                                     TTL_read_pos(TOWER_AXIS_ADDR_QIANHOU)};
+        const float angle[3] = {tower_axis_position_to_deg(TOWER_AXIS_ADDR_DIZUO, position[0]),
+                                tower_axis_position_to_deg(TOWER_AXIS_ADDR_SHENG, position[1]),
+                                tower_axis_position_to_deg(TOWER_AXIS_ADDR_QIANHOU, position[2])};
         uint32_t bits[3];
         memcpy(bits, angle, sizeof(bits));
         uint32_t primask = __get_PRIMASK();
         __disable_irq();
+        memcpy(motor_position, position, sizeof(motor_position));
         tower_pose_probe[1] = bits[0];
         tower_pose_probe[2] = bits[1];
         tower_pose_probe[3] = bits[2];
@@ -39,28 +43,23 @@ void APP_TowerMeasure_Run(void)
     }
 }
 
-static void format_angle(char *out, size_t len, char tag, float deg)
+static void format_count(char *out, size_t len, char tag, int32_t position)
 {
-    if (!isfinite(deg))
+    if (position == -999999)
     {
         snprintf(out, len, "%c:---", tag);
         return;
     }
-    long tenth = lroundf(deg * 10.0f);
-    unsigned long magnitude = (unsigned long)(tenth < 0L ? -tenth : tenth);
-    snprintf(out, len, "%c:%s%lu.%lu", tag, tenth < 0L ? "-" : "",
-             magnitude / 10UL, magnitude % 10UL);
+    snprintf(out, len, "%c:%ld", tag, (long)position);
 }
 
 void APP_TowerMeasure_FormatScreen(char *line0, size_t len0, char *line1, size_t len1)
 {
-    uint32_t bits[3];
+    int32_t position[3];
     uint32_t primask = __get_PRIMASK();
     __disable_irq();
     uint32_t samples = tower_pose_probe[4];
-    bits[0] = tower_pose_probe[1];
-    bits[1] = tower_pose_probe[2];
-    bits[2] = tower_pose_probe[3];
+    memcpy(position, motor_position, sizeof(position));
     __set_PRIMASK(primask);
     if (samples == 0U)
     {
@@ -69,12 +68,10 @@ void APP_TowerMeasure_FormatScreen(char *line0, size_t len0, char *line1, size_t
         return;
     }
 
-    float angle[3];
     char d[16], s[16], q[16];
-    memcpy(angle, bits, sizeof(angle));
-    format_angle(d, sizeof(d), 'D', angle[0]);
-    format_angle(s, sizeof(s), 'S', angle[1]);
-    format_angle(q, sizeof(q), 'Q', angle[2]);
+    format_count(d, sizeof(d), 'D', position[0]);
+    format_count(s, sizeof(s), 'S', position[1]);
+    format_count(q, sizeof(q), 'Q', position[2]);
     snprintf(line0, len0, "page0.t0.txt=\"%s %s\"", d, s);
     snprintf(line1, len1, "page0.t1.txt=\"%s\"", q);
 }

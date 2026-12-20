@@ -17,7 +17,7 @@
 
    ★ 与 bus_servo.c / servo.c 的关系：
      低层协议与 PWM 实现放在 BSP/Src/chassis/bus_servo.c 与 servo.c
-     （从原工程完整移植）。本文件只做薄封装 + 夹爪三态，
+     （从原工程完整移植）。本文件只做薄封装 + 夹爪开合，
      避免同一份总线舵机协议在工程里存在两份实现。
 
    ★ 与 tower_arm.c 的关系：
@@ -37,13 +37,14 @@ void BSP_CLAW_Init(void);
    其它值（含 0）不做动作。 */
 void car_zhuan_pan(int32_t slot);
 
-/* 夹爪三态（与原工程 tower_task.c 的 claw_set / claw_set_jiao 一致） */
-#define CLAW_ANGLE_OPEN    120.0f   /* 张开 */
-#define CLAW_ANGLE_RELEASE     128.0f
-#define CLAW_ANGLE_CLOSE   (CLAW_CLOSE_POS * 0.24f) /* 合拢，舵机原始位置 620 */
-#define CLAW_ANGLE_JIAO    95.0f    /* 动态抓取预备角 */
-#define CLAW_ANGLE_IDENTIFY 40.0f   /* 识别姿态（摄像头看远） */
+/* 动作按 bus_servo.h 的两个原始位置下发。角度仅供反馈及旧接口使用。 */
+#define CLAW_ANGLE_OPEN      (CLAW_OPEN_POS * 0.24f)
+#define CLAW_ANGLE_CLOSE     (CLAW_CLOSE_POS * 0.24f)
+#define CLAW_ANGLE_RELEASE   CLAW_ANGLE_OPEN
+#define CLAW_ANGLE_JIAO      CLAW_ANGLE_OPEN
+#define CLAW_ANGLE_IDENTIFY  CLAW_ANGLE_OPEN
 
+uint8_t claw_try_open(void);
 void claw_release_small(void);
 void claw_set_open(void);      /* 张爪 */
 extern volatile float claw_dbg_close_angle;

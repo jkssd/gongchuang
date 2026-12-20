@@ -2,7 +2,6 @@
 #include "Base_motor.h"
 #include "X_V2_TLL.h"
 #include "cmsis_os2.h"
-extern __IO uint16_t ttl_mmcl_len;
 
 /* ★ 仿真模式：车不上电时，塔吊电机不响应，等到位会一直超时。
    置 1 后所有轴动作不发 UART、所有等待立即返回成功，
@@ -27,14 +26,11 @@ volatile uint8_t tower_sim_mode = 0;
 #define TL_HOME_ZERO_COUNTS    2185  /* 约 12 度 */
 
 /* 电机速度/加速度（原工程 TA_VEL/TA_ACC 量级） */
-#define TL_VEL_DIZUO   1800
 #define TL_ACC_DIZUO   200
-#define TL_VEL_SHENG   2600
 #define TL_ACC_SHENG   242
 /* 底座带 2.5 齿轮，命令角度要乘补偿；且方向与底座反 */
 #define TL_DIZUO_FEN      2.0f
 #define TL_DIZUO_CHILUN   2.5f
-#define TL_VEL_QIANHOU 560    /* 前后伸缩轴速度RPM */
 #define TL_ACC_QIANHOU 200    /* 前后伸缩轴加速度档位 */
 
 void tower_lift_set_enabled(uint8_t enabled)
@@ -54,6 +50,28 @@ void tower_lite_init(void)
 
 volatile int16_t tower_lite_home_ack[2];
 static int32_t tower_lite_home_start[2];
+
+uint8_t tower_lite_home_submit(void)
+{
+    const uint8_t addr[2] = {TL_ADDR_QIANHOU, TL_ADDR_DIZUO};
+    const uint8_t mode[2] = {TL_HOME_QIANHOU_MODE, TL_HOME_DIZUO_MODE};
+    uint8_t sent = 1U;
+
+    /* 沿用省赛工程的使能顺序及回零模式，动作间留出串口通信间隔。 */
+    for (uint8_t i = 0U; i < 2U; ++i)
+    {
+        TTL_Emm_V5_En_Control(addr[i], true, false);
+        osDelay(25U);
+    }
+    for (uint8_t i = 0U; i < 2U; ++i)
+    {
+        tower_lite_home_ack[i] = -1; /* 本流程未读取驱动器回复。 */
+        if (!TTL_Emm_V5_Origin_Trigger(addr[i], mode[i], false))
+            sent = 0U;
+        osDelay(25U);
+    }
+    return sent;
+}
 
 static uint8_t tower_home_acknowledged(int16_t ack)
 {
@@ -199,20 +217,38 @@ void tower_lite_stop(void)
     TTL_Emm_V5_Stop_Now(TL_ADDR_QIANHOU, false);
 }
 
+void tower_planar_wait_delay(uint32_t sent_at)
+{
+    const uint32_t elapsed = HAL_GetTick() - sent_at;
+    if (elapsed < TL_PLANAR_DELAY_MS)
+        base_pose_delay(TL_PLANAR_DELAY_MS - elapsed);
+}
+
 /* ===== 前后伸缩轴（爪子伸出/收回）=====
    角度约定：0=前伸到头，数增大=收缩；方向沿用 tower_* 的 dir 规则
    （hou>=0 时 dir=0）。非阻塞，只发一条位置命令。 */
-void tower_qianhou_move_profile(float angle_deg, uint16_t rpm)
+static uint8_t tower_send_push(float angle_deg, uint16_t rpm)
 {
     /* 省赛方案 ta_qianhou_move：3 号平推驱动使用 MMCL 广播包。 */
     if (angle_deg < TL_QIANHOU_HOME_DEG) angle_deg = TL_QIANHOU_HOME_DEG;
     if (angle_deg > TL_QIANHOU_STOW_DEG) angle_deg = TL_QIANHOU_STOW_DEG;
     if (rpm > TL_VEL_QIANHOU) rpm = TL_VEL_QIANHOU;
-    ttl_mmcl_len = 0;
-    TTL_Emm_V5_MMCL_Pos_Control_Angle(TL_ADDR_QIANHOU, 0U,
-                                     rpm, TL_ACC_QIANHOU,
-                                     angle_deg, true, false);
-    TTL_Emm_V5_Multi_Motor_Cmd(0U);
+    const ttl_position_command_t command = {
+        TL_ADDR_QIANHOU, 0U, rpm, TL_ACC_QIANHOU, angle_deg, true
+    };
+    return TTL_EmmV5_SendPositionBatch(&command, 1U);
+}
+
+void tower_qianhou_move_profile(float angle_deg, uint16_t rpm)
+{
+    (void)tower_send_push(angle_deg, rpm);
+}
+
+uint8_t tower_qianhou_move_timed(float angle_deg)
+{
+    if (!tower_send_push(angle_deg, TL_VEL_QIANHOU)) return 0U;
+    tower_planar_wait_delay(HAL_GetTick());
+    return 1U;
 }
 
 void tower_qianhou_move(float angle_deg)
@@ -256,7 +292,8 @@ static void tower_lift_send(int32_t target, uint16_t rpm, uint8_t absolute)
 {
     float angle = fabsf(target * (360.0f / 65536.0f));
     TTL_Emm_V5_Pos_Control_Angle(TL_ADDR_SHENG, target < 0 ? 1U : 0U,
-                                 rpm, 200U, angle, absolute != 0U, false);
+                                 TL_LIMIT_RPM(rpm, TL_VEL_SHENG), 200U,
+                                 angle, absolute != 0U, false);
     tower_lift_tx_status = ttl_pos_tx_status;
 }
 
@@ -469,9 +506,16 @@ static void lift_wait_with_poll(uint32_t ms, int32_t position,
     }
 }
 
-uint8_t tower_lift_move_calibrated_with_poll(float degrees,
+uint8_t tower_lift_move_calibrated_with_poll(float degrees, uint16_t rpm,
                                             void (*poll)(int32_t position, void *context),
                                             void *context)
+{
+    return tower_lift_move_monitored(degrees, rpm, poll, context, NULL);
+}
+
+uint8_t tower_lift_move_monitored(float degrees, uint16_t rpm,
+                                  void (*poll)(int32_t, void *), void *context,
+                                  tower_position_reader_t read_position)
 {
     const int32_t target = (int32_t)lroundf(-degrees * (65536.0f / 360.0f));
     const int32_t tolerance = 2185; /* 12 encoder degrees */
@@ -485,7 +529,8 @@ uint8_t tower_lift_move_calibrated_with_poll(float degrees,
     const uint32_t feedback_start = HAL_GetTick();
     do
     {
-        initial = TTL_read_pos(TL_ADDR_SHENG);
+        initial = read_position ? read_position(TL_ADDR_SHENG, feedback_start) :
+                                  TTL_read_pos(TL_ADDR_SHENG);
         if (initial != -999999) break;
         lift_wait_with_poll(20U, last_position, poll, context);
     } while (HAL_GetTick() - feedback_start < 1100U);
@@ -497,19 +542,21 @@ uint8_t tower_lift_move_calibrated_with_poll(float degrees,
     last_position = initial;
     if (initial < target - tolerance || initial > target + tolerance)
     {
-        tower_lift_send(target, 450U, 1U);
+        tower_lift_send(target, rpm, 1U);
         if (tower_lift_tx_status != HAL_OK)
         {
             tower_lift_fault = 1U;
             return 0U;
         }
+        if (read_position) last_position = -999999;
         lift_wait_with_poll(70U, last_position, poll, context);
     }
     const uint32_t start = HAL_GetTick();
     uint32_t last_feedback = start;
     while (HAL_GetTick() - start < 5000U)
     {
-        const int32_t position = TTL_EmmV5_QueryPosition(TL_ADDR_SHENG);
+        const int32_t position = read_position ? read_position(TL_ADDR_SHENG, last_feedback) :
+                                                TTL_EmmV5_QueryPosition(TL_ADDR_SHENG);
         if (position != -999999)
         {
             last_position = position;
@@ -543,6 +590,7 @@ uint8_t tower_lift_move_calibrated_with_poll(float degrees,
                         tower_grasp_lift_stop();
                         return 0U;
                     }
+                    if (read_position) last_position = -999999;
                     lift_wait_with_poll(70U, last_position, poll, context);
                 }
             }
@@ -550,6 +598,8 @@ uint8_t tower_lift_move_calibrated_with_poll(float degrees,
         else
         {
             stable = 0U;
+            /* Do not trigger tray indexing from an old clearance sample. */
+            if (read_position) last_position = -999999;
             if (HAL_GetTick() - last_feedback >= 1100U)
             {
                 tower_lift_fault = 2U;
@@ -569,7 +619,7 @@ uint8_t tower_lift_move_calibrated_with_poll(float degrees,
 
 uint8_t tower_lift_move_calibrated(float degrees)
 {
-    return tower_lift_move_calibrated_with_poll(degrees, NULL, NULL);
+    return tower_lift_move_calibrated_with_poll(degrees, TL_VEL_SHENG, NULL, NULL);
 }
 
 int32_t tower_qianhou_read_position(void)
@@ -693,118 +743,41 @@ uint8_t tower_test_return_to_top(void)
     return tower_raise_from(TL_FIXED_GRASP_TARGET_DEG);
 }
 
-/* 1: starting read failed, 2: outside allowed range, 3: sent,
-   4: reached targets, 5: timed out. */
+/* 2: invalid target, 3: sent, 4: 800 ms delay complete, 6: TX failed. */
 volatile uint8_t tower_place_turn_state;
-volatile int32_t tower_place_base_position;
-volatile int32_t tower_place_push_position;
 
-/* Placement motion carries a raised load. Use the original MMCL packet and
-   angle conversion, at gentler velocities and acceleration. */
-#define TL_PLACE_BASE_RPM       80U
-#define TL_PLACE_PUSH_RPM      120U
-#define TL_PLACE_ACCEL         100U
-#define TL_PLACE_FINE_RPM       18U
-#define TL_PLACE_FINE_ACCEL     60U
-#define TL_PLACE_BASE_TOL      364  /* 2 motor degrees */
-#define TL_PLACE_PUSH_TOL      455  /* 2.5 motor degrees */
-#define TL_PLACE_STABLE_DELTA   73  /* 0.4 motor degrees per sample */
-#define TL_PLACE_SETTLE_MS     250U
-
-static uint8_t tower_send_planar(int32_t base_delta, int32_t push_delta, uint8_t fine)
-{
-    extern volatile uint8_t ttl_mmcl_tx_status;
-    const float counts_per_degree = 65536.0f / 360.0f;
-    const float base_travel = fabsf(base_delta / counts_per_degree) * TL_DIZUO_FEN;
-    const float push_travel = fabsf(push_delta / counts_per_degree);
-    ttl_mmcl_len = 0U;
-    if (base_delta < -TL_PLACE_BASE_TOL || base_delta > TL_PLACE_BASE_TOL)
-        TTL_Emm_V5_MMCL_Pos_Control_Angle(TL_ADDR_DIZUO, base_delta < 0 ? 1U : 0U,
-            fine ? TL_PLACE_FINE_RPM : TL_PLACE_BASE_RPM,
-            fine ? TL_PLACE_FINE_ACCEL : TL_PLACE_ACCEL, base_travel, false, false);
-    if (push_delta < -TL_PLACE_PUSH_TOL || push_delta > TL_PLACE_PUSH_TOL)
-        TTL_Emm_V5_MMCL_Pos_Control_Angle(TL_ADDR_QIANHOU, push_delta < 0 ? 1U : 0U,
-            fine ? TL_PLACE_FINE_RPM : TL_PLACE_PUSH_RPM,
-            fine ? TL_PLACE_FINE_ACCEL : TL_PLACE_ACCEL, push_travel, false, false);
-    if (!ttl_mmcl_len) return 1U;
-    TTL_Emm_V5_Multi_Motor_Cmd(0U);
-    if (ttl_mmcl_tx_status != HAL_OK) return 0U;
-    base_pose_delay(5U);
-    return TTL_Emm_V5_Synchronous_motion(0U) == HAL_OK;
-}
+#define TL_PLACE_BASE_RPM 80U
+#define TL_PLACE_PUSH_RPM 120U
+#define TL_PLACE_ACCEL    100U
 
 static uint8_t tower_move_planar(float base_deg, float push_deg, uint8_t during_return)
 {
-    const float counts_per_degree = 65536.0f / 360.0f;
-    const int32_t base_target = (int32_t)lroundf(base_deg * counts_per_degree);
-    const int32_t push_target = (int32_t)lroundf(push_deg * counts_per_degree);
-    int32_t base = tower_read_position_retry(TL_ADDR_DIZUO);
-    int32_t push = tower_read_position_retry(TL_ADDR_QIANHOU);
-    tower_place_base_position = base;
-    tower_place_push_position = push;
-    tower_place_turn_state = 1U;
-    if (base == -999999 || push == -999999) return 0U;
-
     tower_place_turn_state = 2U;
     if (base_deg < TL_PLACE_BASE_DEG || base_deg > TL_BASE_HOME_DEG ||
-        push_deg < TL_QIANHOU_HOME_DEG || push_deg > TL_QIANHOU_STOW_DEG ||
-        push < -TL_AXIS_TARGET_TOLERANCE_COUNTS ||
-        push > (int32_t)(TL_QIANHOU_STOW_DEG * counts_per_degree) + TL_AXIS_TARGET_TOLERANCE_COUNTS ||
-        base < (int32_t)(TL_PLACE_BASE_DEG * counts_per_degree) - TL_AXIS_TARGET_TOLERANCE_COUNTS ||
-        base > TL_AXIS_TARGET_TOLERANCE_COUNTS)
+        push_deg < TL_QIANHOU_HOME_DEG || push_deg > TL_TRAY_PUSH_DEG)
         return 0U;
     if (during_return && goto_xy_back_failed()) return 0U;
-    if (!tower_send_planar(base_target - base, push_target - push, 0U))
+
+    /* Absolute targets use the established home coordinate. Keep the
+       original base direction and two-times drive-angle conversion. */
+    const ttl_position_command_t commands[2] = {
+        {TL_ADDR_DIZUO, base_deg < 0.0f ? 1U : 0U,
+         during_return ? TL_TRAY_RETURN_RPM : TL_PLACE_BASE_RPM,
+         TL_PLACE_ACCEL, fabsf(base_deg) * TL_DIZUO_FEN, true},
+        {TL_ADDR_QIANHOU, 0U, TL_PLACE_PUSH_RPM,
+         TL_PLACE_ACCEL, push_deg, true}
+    };
+    if (!TTL_EmmV5_SendPositionBatch(commands, 2U))
     {
         tower_place_turn_state = 6U;
         goto stop;
     }
     tower_place_turn_state = 3U;
-    uint32_t began = HAL_GetTick(), stable_since = began;
-    uint8_t fine = 0U;
-    int32_t stable_base = base, stable_push = push;
-    while (HAL_GetTick() - began < 7500U)
-    {
-        base_pose_delay(45U);
-        if (during_return && goto_xy_back_failed()) goto stop;
-        base = TTL_read_pos(TL_ADDR_DIZUO);
-        push = TTL_read_pos(TL_ADDR_QIANHOU);
-        const uint32_t now = HAL_GetTick();
-        if (base != -999999) tower_place_base_position = base;
-        if (push != -999999) tower_place_push_position = push;
-        if (base == -999999 || push == -999999)
-        {
-            stable_since = now;
-            continue;
-        }
-        const int32_t base_error = base_target - base, push_error = push_target - push;
-        if (labs(base - stable_base) > TL_PLACE_STABLE_DELTA ||
-            labs(push - stable_push) > TL_PLACE_STABLE_DELTA)
-        {
-            stable_base = base; stable_push = push; stable_since = now;
-        }
-        if (now - stable_since < TL_PLACE_SETTLE_MS) continue;
-        if (labs(base_error) <= TL_PLACE_BASE_TOL && labs(push_error) <= TL_PLACE_PUSH_TOL)
-        {
-            tower_place_turn_state = 4U;
-            return 1U;
-        }
-        /* A stopped drive within the former 10-degree tolerance may need
-           one slow corrective move; never chase a large or failed move. */
-        if (!fine && now - began >= 1000U &&
-            labs(base_error) <= TL_AXIS_TARGET_TOLERANCE_COUNTS &&
-            labs(push_error) <= TL_AXIS_TARGET_TOLERANCE_COUNTS)
-        {
-            fine = 1U;
-            if (!tower_send_planar(base_error, push_error, 1U))
-            {
-                tower_place_turn_state = 6U;
-                goto stop;
-            }
-            stable_since = HAL_GetTick();
-        }
-    }
-    tower_place_turn_state = 5U;
+    tower_planar_wait_delay(HAL_GetTick());
+    if (during_return && goto_xy_back_failed()) goto stop;
+    tower_place_turn_state = 4U;
+    return 1U;
+
 stop:
     TTL_Emm_V5_Stop_Now(TL_ADDR_DIZUO, false);
     TTL_Emm_V5_Stop_Now(TL_ADDR_QIANHOU, false);
@@ -859,19 +832,12 @@ void tower_dizuo_tongshi(float zhuan, float sheng, float hou)
     uint8_t dir_qianhou = (hou >= 0.0f) ? 0U : 1U;
     float mag_qianhou = fabsf(hou);
 
-    ttl_mmcl_len = 0;                       /* 清空多机包缓存（原工程同款） */
-    TTL_Emm_V5_MMCL_Pos_Control_Angle(TL_ADDR_DIZUO, dir_dizuo,
-                                     TL_VEL_DIZUO, TL_ACC_DIZUO,
-                                     mag_dizuo, true, false);
-    TTL_Emm_V5_MMCL_Pos_Control_Angle(TL_ADDR_SHENG, dir_sheng,
-                                     TL_VEL_SHENG, TL_ACC_SHENG,
-                                     mag_sheng, true, false);
-    TTL_Emm_V5_MMCL_Pos_Control_Angle(TL_ADDR_QIANHOU, dir_qianhou,
-                                     TL_VEL_QIANHOU, TL_ACC_QIANHOU,
-                                     mag_qianhou, true, false);
-    TTL_Emm_V5_Multi_Motor_Cmd(0);           /* 发车 */
-    HAL_Delay(5);
-    TTL_Emm_V5_Synchronous_motion(0);         /* 同步运动帧 */
+    const ttl_position_command_t commands[3] = {
+        {TL_ADDR_DIZUO, dir_dizuo, TL_VEL_DIZUO, TL_ACC_DIZUO, mag_dizuo, true},
+        {TL_ADDR_SHENG, dir_sheng, TL_VEL_SHENG, TL_ACC_SHENG, mag_sheng, true},
+        {TL_ADDR_QIANHOU, dir_qianhou, TL_VEL_QIANHOU, TL_ACC_QIANHOU, mag_qianhou, true}
+    };
+    (void)TTL_EmmV5_SendPositionBatch(commands, 3U);
 }
 
 /*-------------------------------------------------------------------------------------------------------------------

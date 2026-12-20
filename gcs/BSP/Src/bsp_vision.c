@@ -37,6 +37,11 @@
 #define VIS_SCAN_LEN 7
 #define VIS_HB_LEN   6
 #define VIS_BUF_SIZE 32
+#define VIS_PNP 0x12U
+#define VIS_PNP_LEN 20U
+static vision_pnp_t pnp_frame;
+static uint8_t pnp_token, pnp_have_seq, pnp_new;
+static uint32_t pnp_request_ms;
 
 volatile uint8_t vision_qr[12] = {0};
 uint8_t vision_ring_new, vision_ring_found;
@@ -148,6 +153,7 @@ static void vision_flush_command(void);
 
 static uint8_t type_to_len(uint8_t t)
 {
+    if (t == VIS_PNP) return VIS_PNP_LEN;
     if (t == VIS_RING || t == VIS_RING_NEAREST) return VIS_RING_LEN;
     if (t == VIS_QR || t == VIS_QR_ALT) return VIS_QR_LEN;
     if (t == VIS_SCAN || t == VIS_RESET) return VIS_SCAN_LEN;
@@ -391,6 +397,34 @@ void BSP_VISION_Poll(void)
             }
         }
     }
+    else if (frame[1] == VIS_PNP && n == VIS_PNP_LEN)
+    {
+        const uint8_t delta = (uint8_t)(frame[3] - pnp_frame.sequence);
+        if (requested_ring_mode != VIS_PNP || frame[2] != pnp_token ||
+            frame[4] > 7U || frame[5] >= 230U ||
+            (pnp_have_seq && (!delta || delta >= 128U))) return;
+        pnp_frame.rx_ms = rx_ms;
+        pnp_frame.sequence = frame[3];
+        pnp_frame.mask = frame[4];
+        pnp_frame.age_ms = frame[5];
+        for (i = 0U; i < 3U; ++i)
+        {
+            const uint8_t *p = frame + 6U + i * 4U;
+            pnp_frame.u10[i] = (int16_t)(((uint16_t)p[0] << 8) | p[1]);
+            pnp_frame.v10[i] = (int16_t)(((uint16_t)p[2] << 8) | p[3]);
+        }
+        pnp_frame.line_count = 0U;
+        pnp_frame.line_tenths = 0;
+        if (!(pnp_frame.mask & 1U) &&
+            pnp_frame.v10[0] >= 2 && pnp_frame.v10[0] <= 3 &&
+            pnp_frame.u10[0] >= -400 && pnp_frame.u10[0] <= 400)
+        {
+            pnp_frame.line_count = (uint8_t)pnp_frame.v10[0];
+            pnp_frame.line_tenths = pnp_frame.u10[0];
+            pnp_frame.u10[0] = pnp_frame.v10[0] = 0;
+        }
+        pnp_new = pnp_have_seq = 1U;
+    }
     else if (frame[1] == VIS_CAMERA_GYRO && n == VIS_CAMERA_GYRO_LEN)
     {
         vision_camera_gyro_rx_ms = rx_ms;
@@ -606,6 +640,32 @@ void BSP_VISION_RequestRing2(void)
     BSP_VISION_RequestRing(2U);
 }
 
+void BSP_VISION_PnPBegin(void)
+{
+    if (++pnp_token == 0U) ++pnp_token;
+    requested_ring_mode = VIS_PNP;
+    pnp_new = pnp_have_seq = 0U;
+    pnp_request_ms = HAL_GetTick();
+    vision_send_cmd(VIS_PNP, pnp_token);
+}
+
+uint8_t BSP_VISION_PnPRead(vision_pnp_t *out)
+{
+    if (requested_ring_mode != VIS_PNP || out == NULL) return 0U;
+    if (HAL_GetTick() - pnp_request_ms >= 400U)
+    {
+        pnp_request_ms = HAL_GetTick();
+        vision_send_cmd(VIS_PNP, pnp_token);
+    }
+    BSP_VISION_Poll();
+    if (!pnp_new) return 0U;
+    pnp_new = 0U;
+    if (!vision_ready_at(HAL_GetTick()) ||
+        HAL_GetTick() - pnp_frame.rx_ms > 250U - pnp_frame.age_ms) return 0U;
+    *out = pnp_frame;
+    return 1U;
+}
+
 void BSP_VISION_RequestCameraGyro(void)
 {
     (void)vision_send_cmd(VIS_CAMERA_GYRO, 0U);
@@ -666,6 +726,7 @@ uint8_t BSP_VISION_HasUV(void)
 
 void BSP_VISION_Idle(void)
 {
+    pnp_new = pnp_have_seq = 0U;
     requested_ring_mode = 0U;
     /* 模式 0 = 空闲，对应原工程 visual_idle()；扫完必须发，否则 MaixCAM 一直扫 */
     vision_send_cmd(0x00, 0x00);

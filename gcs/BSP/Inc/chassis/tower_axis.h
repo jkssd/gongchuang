@@ -145,6 +145,7 @@ int32_t tower_deg_to_read(uint8_t addr, float deg);
 
 /* 由 0x36 编码器读数反算轴角度（度）；读失败返回 NaN */
 float tower_axis_read_deg(uint8_t addr);
+float tower_axis_position_to_deg(uint8_t addr, int32_t position);
 
 /* ------------------------------------------------------------
    驱动器 PID（底座轴）

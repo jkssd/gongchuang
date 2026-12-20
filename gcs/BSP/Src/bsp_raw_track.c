@@ -620,7 +620,7 @@ retry_capture:
         }
 
         now = HAL_GetTick();
-        if (now - query_at >= 40U)
+        if (now - query_at >= TL_AXIS_POSITION_POLL_MS)
         {
             query_at = now;
             const int32_t encoder = tower_qianhou_read_position();

@@ -37,7 +37,9 @@ uint8_t MotorUart_Lock(UART_HandleTypeDef *uart)
 {
   if (osKernelGetState() != osKernelRunning) return 1U;
   osMutexId_t lock = uart->Instance == USART3 ? motor_uart3_lock : motor_uart5_lock;
-  return lock != NULL && osMutexAcquire(lock, 40U) == osOK;
+  /* USART3 can hold the lock across several addressed motor frames. */
+  const uint32_t timeout = uart->Instance == USART3 ? 100U : 40U;
+  return lock != NULL && osMutexAcquire(lock, timeout) == osOK;
 }
 
 void MotorUart_Unlock(UART_HandleTypeDef *uart)
@@ -351,11 +353,15 @@ void HAL_UART_MspInit(UART_HandleTypeDef* uartHandle)
     PB10     ------> USART3_TX
     PB11     ------> USART3_RX
     */
-    GPIO_InitStruct.Pin = GPIO_PIN_10|GPIO_PIN_11;
+    GPIO_InitStruct.Pin = GPIO_PIN_10;
     GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
     GPIO_InitStruct.Pull = GPIO_NOPULL;
     GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
     GPIO_InitStruct.Alternate = GPIO_AF7_USART3;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+    /* The shared drive reply line is idle high between addressed replies. */
+    GPIO_InitStruct.Pin = GPIO_PIN_11;
+    GPIO_InitStruct.Pull = GPIO_PULLUP;
     HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
     /* USART3 DMA Init */
@@ -367,7 +373,7 @@ void HAL_UART_MspInit(UART_HandleTypeDef* uartHandle)
     hdma_usart3_rx.Init.MemInc = DMA_MINC_ENABLE;
     hdma_usart3_rx.Init.PeriphDataAlignment = DMA_PDATAALIGN_BYTE;
     hdma_usart3_rx.Init.MemDataAlignment = DMA_MDATAALIGN_BYTE;
-    hdma_usart3_rx.Init.Mode = DMA_NORMAL;
+    hdma_usart3_rx.Init.Mode = DMA_CIRCULAR;
     hdma_usart3_rx.Init.Priority = DMA_PRIORITY_HIGH;
     hdma_usart3_rx.Init.FIFOMode = DMA_FIFOMODE_DISABLE;
     if (HAL_DMA_Init(&hdma_usart3_rx) != HAL_OK)

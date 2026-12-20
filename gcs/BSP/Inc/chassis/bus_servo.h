@@ -13,10 +13,9 @@
 #define CLAW_BUS_ID     1       /* 爪子舵机ID（出厂默认1） */
 #define CLAW_TX_ONLY    1U      /* USART6 仅发送动作，夹爪按时序继续。 */
 
-/* 开合位置 0~1000(=0~240°)：按原PWM舵机 open=0°/close=80° 换算的初值，
-   上车实测开合幅度不对就只改这两个宏 */
-#define CLAW_OPEN_POS   0       /* 张爪位置 */
-#define CLAW_CLOSE_POS  620     /* 实车标定的舵机原始合爪位置 */
+/* 夹爪原始位置 0~1000。复位、预张、放料和各阶段合爪共用。 */
+#define CLAW_OPEN_POS   570U
+#define CLAW_CLOSE_POS  700U
 #define CLAW_MOVE_MS    500     /* 开合动作时间ms：太小撞、太慢拖沓 */
 
 /* 上电调一次：给爪子舵机上力矩，在物理原位锁住（内部只执行一次，不发动作不跳位） */

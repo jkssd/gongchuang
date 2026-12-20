@@ -1,6 +1,6 @@
 #include "bsp_claw.h"
-#include "servo.h"        /* servo_init / servo_zhuan_pan（TIM1_CH1 车盘 PWM） */
-#include "bus_servo.h"    /* bus_servo_load / bus_servo_move_angle（USART6 夹爪总线） */
+#include "servo.h"        /* servo_init / servo_tray_index（TIM1_CH1 车盘 PWM） */
+#include "bus_servo.h"    /* bus_servo_load / bus_servo_move（USART6 夹爪总线） */
 #include "stm32f4xx_hal.h"
 
 /* ============================================================
@@ -30,29 +30,25 @@ void BSP_CLAW_Init(void)
 
 /*-------------------------------------------------------------------------------------------------------------------
 //  @brief              设置车盘舵机目标槽位
-//  @param             slot 目标槽位 1~3（沿用原工程 tower_task.c 的角度表）
+//  @param             slot 目标槽位 1~3（使用上电复位和任务共用的槽位标定）
 //  @Sample usage:     car_zhuan_pan(2);
 //------------------------------------------------------------------------------------------------------------------*/
 void car_zhuan_pan(int32_t slot)
 {
-    if (slot == 1)
+    if (slot >= 1 && slot <= 3)
     {
-        servo_zhuan_pan(5);
-    }
-    else if (slot == 2)
-    {
-        servo_zhuan_pan(124);
-    }
-    else if (slot == 3)
-    {
-        servo_zhuan_pan(239);
+        (void)servo_tray_index((uint8_t)(slot - 1));
     }
     /* 其它槽号（含 0=不转）不动 */
 }
 
-/* 夹爪三态（角度值与原工程 tower_task.c 一致） */
-void claw_release_small(void) { bus_servo_move_angle(CLAW_BUS_ID, CLAW_ANGLE_RELEASE, 100); }
-void claw_set_open(void)     { bus_servo_move_angle(CLAW_BUS_ID, CLAW_ANGLE_OPEN, 100); }
+/* 直接发送原始位置，所有放爪入口与复位一致。 */
+uint8_t claw_try_open(void)   { return bus_servo_move(CLAW_BUS_ID, CLAW_OPEN_POS, 100U); }
+void claw_set_open(void)      { (void)claw_try_open(); }
+void claw_release_small(void) { claw_set_open(); }
+void claw_set_jiao(void)      { claw_set_open(); }
+void claw_set_identify(void)  { claw_set_open(); }
+
 volatile float claw_dbg_close_angle = 999.0f;
 
 uint8_t claw_send_close(void)
@@ -94,7 +90,7 @@ uint8_t claw_grip_contact_detected(void)
     return 0U;
 #else
     claw_dbg_close_angle = bus_servo_read_angle(CLAW_BUS_ID);
-    return claw_dbg_close_angle >= 125.0f &&
+    return claw_dbg_close_angle >= CLAW_ANGLE_OPEN + 3.0f &&
            claw_dbg_close_angle < CLAW_ANGLE_CLOSE - 3.0f;
 #endif
 }
@@ -103,5 +99,3 @@ void claw_set_close(void)
 {
     (void)claw_close_confirmed();
 }
-void claw_set_jiao(void)     { bus_servo_move_angle(CLAW_BUS_ID, CLAW_ANGLE_JIAO, 100); }
-void claw_set_identify(void) { bus_servo_move_angle(CLAW_BUS_ID, CLAW_ANGLE_IDENTIFY, 100); }

@@ -26,4 +26,6 @@ void ops_get_body_distance(float *forward_mm, float *left_mm);              /* �
 
 /* OPS 是否已初始化（编码器已启动、TIM7 已在 1ms 采样） */
 uint8_t ops_is_ready(void);
+uint8_t ops_pose_fresh(void);
+uint32_t ops_discontinuities(void);
 #endif

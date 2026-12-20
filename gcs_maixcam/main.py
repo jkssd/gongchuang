@@ -6,7 +6,7 @@ MaixCAM2：USB 摄像头(HOST) + YOLO11 识别 + WiFi 无线图传
   1. USB 口切 HOST，读取外接 USB 摄像头（标准 UVC）
   2. YOLO11 推理 + 画框标记（类别 分数 中心坐标）
   3. 本地屏幕显示 + WiFi MJPEG 图传
-     - http://<设备IP>:8000/stream  带识别框的实时画面
+     - http://<设备IP>:8000/stream  无识别框的实时画面
 
 模型：/root/models/gongchuang_v4/model.mud（16类，含 dblue/lblue/purple）
       三尺度 4D 输出，输入 320x256。
@@ -30,6 +30,8 @@ CAPTURE_FLAG = "/root/capture_raw_mode"
 # ==================== 模型参数 ====================
 MODEL_PATH = None
 MODEL_CANDIDATES = (
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "deploy_model", "stage4_yolo11", "model.mud"),
+    "/root/models/gongchuang_stage4/model.mud",
     # 新训练模型（15类，640输入，优先使用）
     "/root/models/gongchuang_v4/model.mud",
     "/root/models/gongchuang_new_v3.0/model.mud",
@@ -448,7 +450,15 @@ def draw_detection(show, det, selected=False):
     if label == "black":
         cv2.circle(show, (det["cx"], det["cy"]), 3, (255, 255, 255), -1)
     text = "{} {:.2f} ({},{})".format(label, det["score"], det["cx"], det["cy"])
+    if det.get("s4_ring"):
+        tag = " PnP" if det.get("s4_pnp") else " 2D"
+        text = "{}{} ({},{})".format(label,tag,det["cx"],det["cy"])
+    elif det.get("s4_roi"):
+        text = "{} ROI".format(label)
     pos = (x, max(18, y - 6))
+    if det.get("s4_ring") or det.get("s4_roi"):
+        label_w = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, .50, 2)[0][0]
+        pos = (max(2, min(x, show.shape[1] - label_w - 3)), pos[1])
     cv2.putText(show, text, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.50,
                 (0, 0, 0) if label != "black" else (255, 255, 255), 4)
     cv2.putText(show, text, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.50, color, 2)
@@ -693,6 +703,7 @@ CMD_CAMERA_GYRO = 0x0E     # 姿态确认：摄像机三轴角速度模长，单
 CMD_STAGE3 = 0x0F          # 阶段三：同一数据包发送物料偏差及摄像机陀螺仪
 
 CMD_STAGE3_OBJECTS = 0x11   # 同帧最多三个物料，附采集时间供 OPS 和编码器补偿
+CMD_STAGE4_PNP = 0x12
 
 _cmd_rx = bytearray()
 
@@ -748,7 +759,8 @@ def uart_poll_command():
 
         if mode in (CMD_MODE_IDLE, CMD_MODE_QR, CMD_MODE_RING, CMD_MODE_RING_NEAREST,
 
-                    RAW_TYPE, RAW_TYPE_V, CMD_CAMERA_GYRO, CMD_STAGE3, CMD_STAGE3_OBJECTS):
+                    RAW_TYPE, RAW_TYPE_V, CMD_CAMERA_GYRO, CMD_STAGE3, CMD_STAGE3_OBJECTS,
+                    CMD_STAGE4_PNP):
 
             latest = (mode, target)
 
@@ -996,6 +1008,684 @@ def uart_send_raw(color, flags, dx, dy, du=0, dv=0, motion=False):
         return True
     except Exception:
         return False
+
+
+# ---- Stage 4 v1.0.35: built-in USB 640x480 calibration and ring solver ----
+_s4p_K = np.array([[485.5730513859176, 0.0, 370.96275707056014], [0.0, 485.45678856117286, 226.40248895481332], [0.0, 0.0, 1.0]], dtype=np.float64)
+_s4p_DIST = np.array([0.08895680997001944, -0.14446077814515332, 0.0, 0.0, 0.0], dtype=np.float64)
+_s4p_SIZE = (640, 480)
+# Task PDF pp.4-6, Table 3 and Fig.5. Diameter at the *outside* of the black stroke.
+_s4p_DIAMETERS = np.array([53., 58., 65., 75., 85., 95.])
+_s4p_RADIUS = _s4p_DIAMETERS[-1] / 2.
+_s4p_CMD = 0x12
+_s4p_N = 112
+_s4p_A = np.arange(_s4p_N) * (2 * math.pi / _s4p_N)
+_s4p_RAYS = np.column_stack((np.cos(_s4p_A), np.sin(_s4p_A))).astype('f')
+
+
+def _s4p_sample(gray, c, rays, rho):
+    return cv2.remap(gray, (c[0] + rays[:, 0:1] * rho).astype('f'),
+                     (c[1] + rays[:, 1:2] * rho).astype('f'), cv2.INTER_LINEAR,
+                     borderMode=cv2.BORDER_REPLICATE).astype('f')
+
+
+def _s4p_boundary(gray, c, radius, refine):
+    # The outside edge goes from black to light. The area beyond it is
+    # light, unlike the light gap preceding the next concentric stroke.
+    lo, hi = (.84, 1.17) if refine else (.68, 1.35)
+    rr = np.arange(int(lo*radius)-4, int(hi*radius)+15, dtype='f')[None, :]
+    prof = _s4p_sample(gray, c, _s4p_RAYS, rr)
+    grad = prof[:, 2:] - prof[:, :-2]
+    g = grad[:, 3:-13]
+    inside = np.minimum(prof[:, 2:-16], prof[:, 3:-15])
+    outer = np.minimum.reduce([prof[:, i:i+g.shape[1]] for i in range(6,16)])
+    quality = .55*g + .45*(outer-inside)
+    candidates = (g > 22.) & (quality > 29.) & (outer > inside + 11.)
+    # Prefer the outer transition when two valid peaks remain.
+    rank = np.where(candidates, quality + 1.35*np.arange(g.shape[1]), -1.)
+    j = rank.argmax(axis=1)
+    rows = np.arange(_s4p_N)
+    k = j+3
+    a,b,d = grad[rows,k-1],grad[rows,k],grad[rows,k+1]
+    delta = np.clip(.5*(d-a)/np.maximum(2*b-a-d,1.), -.5,.5)
+    rho = rr[0,k+1]+delta
+    pts = c+_s4p_RAYS*rho[:,None]
+    mask = ((rank[rows,j] > 0) & (pts[:,0] > 4) & (pts[:,0] < gray.shape[1]-5)
+            & (pts[:,1] > 4) & (pts[:,1] < gray.shape[0]-5))
+    return pts,mask
+
+
+def _s4p_fit(points, ok, radius):
+    # A partial arc may reach a frame edge. Check angular support and
+    # radial residuals; no reflected/padded samples count as observations.
+    keep = ok.copy()
+    for threshold in (4., 2., 1.4, 1.4):
+        if keep.sum() < 34:
+            return None
+        center, axes, angle = cv2.fitEllipse(points[keep].astype('f').reshape(-1,1,2))
+        c = np.array(center)
+        ab = np.array(axes)*.5
+        if ab.min() < .48*radius or ab.max() > 1.6*radius:
+            return None
+        co,si = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+        U = np.array([[co,-si],[si,co]])
+        e = np.abs(np.linalg.norm((points-c)@U/ab,axis=1)-1.)*ab.mean()
+        keep = ok & (e < threshold)
+    if keep.sum()<38 or np.count_nonzero(keep.reshape(16,-1).any(axis=1))<7:
+        return None
+    if ab.min() < .72*ab.max() or not (.76*radius <= ab.mean() <= 1.24*radius):
+        return None
+    return c,ab,U,keep
+
+
+def _s4p_extract(gray, box):
+    h,w = gray.shape
+    x,y,bw,bh = [float(box[k]) for k in ('x','y','w','h')]
+    cut_x,cut_y = x <= 4 or x+bw >= w-4, y <= 4 or y+bh >= h-4
+    if cut_x and cut_y:
+        return None
+    r = .5*(bh if cut_x else bw if cut_y else .5*(bw+bh))
+    if not (26. <= r <= 155.):
+        return None
+    c = np.array([x+bw/2., y+bh/2.])
+    if cut_x:
+        c[0] = x+bw-r if x<=4 else x+r
+    if cut_y:
+        c[1] = y+bh-r if y<=4 else y+r
+    for refine in (False, True):
+        pts, mask = _s4p_boundary(gray, c, r, refine)
+        fit = _s4p_fit(pts, mask, r)
+        if fit is None:
+            return None
+        c,ab,U,keep = fit
+        r = ab.mean()
+    # Check multiple inner printed rings. Reject an isolated disk or object.
+    edges = np.linalg.norm(pts[keep]-c,axis=1)[:,None]
+    rays = (pts[keep]-c) / edges
+    inner = _s4p_sample(gray,c,rays,edges*(_s4p_DIAMETERS[2:5]-1.5)/_s4p_DIAMETERS[-1])
+    gap = _s4p_sample(gray,c,rays,edges*(_s4p_DIAMETERS[2:5]+3.)/_s4p_DIAMETERS[-1])
+    if np.count_nonzero((gap-inner)>17.) < .75*len(edges):
+        return None
+    return pts[keep]
+
+
+def _s4p_pose(pixels, model=None):
+    # Undistorted normalized image cone Q. Its circular section has two
+    # possible normals. The camera looks down at a nearly horizontal table.
+    rays = cv2.undistortPoints(pixels.astype('d').reshape(-1,1,2), _s4p_K, _s4p_DIST).reshape(-1,2)
+    center, axes, theta = cv2.fitEllipse((rays*1000).astype('f').reshape(-1,1,2))
+    c = np.array(center)/1000.
+    co,si = math.cos(math.radians(theta)), math.sin(math.radians(theta))
+    U = np.array([[co,-si],[si,co]])
+    A = (U * (2000./np.array(axes))**2) @ U.T
+    Q = np.empty((3,3))
+    Q[:2,:2] = A
+    Q[:2,2] = Q[2,:2] = -A@c
+    Q[2,2] = c@A@c-1.
+    eig,V = np.linalg.eigh(Q)
+    l3,l2,l1 = eig
+    if not (l3 < 0 < l2 <= l1):
+        return None
+    a = math.sqrt((l1-l2)/(l1-l3))*V[:,2]
+    b = math.sqrt((l2-l3)/(l1-l3))*V[:,0]
+    n = max((b+a,b-a),key=lambda p:abs(p[2]))
+    if n[2] < 0:
+        n=-n
+    if n[2] < .90:
+        return None
+    height = _s4p_RADIUS*l2/math.sqrt(-l1*l3)
+    t = np.linalg.solve(Q,n)
+    t = t*(height/(t@n))
+    # Fix the unobservable rotation about the normal by choosing the
+    # projection of camera +X. Each edge ray supplies its own polar angle.
+    ex = np.array([1.,0.,0.])-n*n[0]
+    ex /= np.linalg.norm(ex)
+    ey = np.array([0., n[2], -n[1]]) / math.hypot(n[2], n[1])
+    basis = np.column_stack((ex,ey,n))
+    rays = np.column_stack((rays,np.ones(len(rays))))
+    uv = ((rays*(height/(rays@n))[:,None]-t)@basis)[:,:2]
+    obj = np.zeros_like(rays)
+    obj[:,:2] = uv*(_s4p_RADIUS/np.linalg.norm(uv,axis=1))[:,None]
+    rv = cv2.Rodrigues(basis)[0]
+    ok,rv,tv = cv2.solvePnP(obj, pixels.astype('d').reshape(-1,1,2), _s4p_K, _s4p_DIST,
+                            rv.copy(), t.reshape(3,1).copy(), True, flags=cv2.SOLVEPNP_ITERATIVE)
+    if not ok:
+        return None
+    fit = cv2.projectPoints(obj,rv,tv,_s4p_K,_s4p_DIST)[0].reshape(-1,2)
+    rms = float(np.sqrt(np.mean(np.sum((fit-pixels)**2,axis=1))))
+    t = tv.reshape(3)
+    normal = cv2.Rodrigues(rv)[0][:,2]
+    if not (rms <= 1.25 and 145.<t[2]<650. and normal[2]>.90 and np.isfinite(t).all()):
+        return None
+    if model is not None:
+        model.update(_obj=obj, _rv=rv, _tv=tv)
+    return t,normal,rms
+
+
+_S4_BAD_FIT = (ArithmeticError,ValueError,TypeError,cv2.error,np.linalg.LinAlgError)
+
+
+def _s4p_ring(gray, box):
+    """Current-frame pixel evidence only. No pose or number assigned here."""
+    try:
+        pts = _s4p_extract(gray,box)
+        if pts is None:
+            return None
+        c,axes,_ = cv2.fitEllipse(pts.astype("f"))
+        if not (0 <= c[0] < 640 and 0 <= c[1] < 480):
+            return None
+        return np.asarray(c), .25*sum(axes), dict(box,_edge=pts)
+    except _S4_BAD_FIT:
+        return None
+
+
+def _s4p_r2(box):
+    """Only the selected second ring reaches solvePnP. Never solve a side ring."""
+    model = {}
+    pose = _s4p_pose(box["_edge"],model)
+    if pose is None:
+        return None
+    t,n,rms = pose
+    delta = t-_S4_REF*((n@t)/(n@_S4_REF))
+    scale = math.hypot(n[1],n[2])
+    xy = np.array([delta[0]/scale,(delta[1]*n[2]-delta[2]*n[1])/scale])
+    if not math.hypot(*xy)<420.:
+        return None
+    box.update(model)
+    box["s4_pnp"] = True
+    return xy,rms,t[2]
+
+
+def _s4p_box(k, hit):
+    c,r,d = hit
+    cx,cy = round(float(c[0])),round(float(c[1]))
+    r = round(r)
+    x,y = max(0,cx-r),max(0,cy-r)
+    x1,y1 = min(639,cx+r),min(479,cy+r)
+    return dict(d,label=RING_LABELS[k-1],cx=cx,cy=cy,x=x,y=y,w=x1-x,h=y1-y,
+                observed_edges=(x,y,x1,y1),s4_ring=True)
+
+
+def _s4p_adjacent(a,b):
+    dx,dy = b[0]-a[0]
+    return (dx > 0 and abs(dy)<1.8*dx and .72*a[1]<b[1]<1.32*a[1]
+            and 2.55 < 2*math.hypot(dx,dy)/(a[1]+b[1]) < 3.8)
+
+
+def _s4p_side_seeds(gray, middle, missing):
+    # Normalize the scale of the CURRENT centre ring. A small dark-stroke
+    # template gives candidate ROIs even when the claw hides the digits.
+    # Template locations never become measurements or control outputs.
+    center, radius, _ = middle
+    if radius < 30. or radius > 140.:
+        return
+    scale = 20. / radius
+    small = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    dark = cv2.subtract(cv2.blur(small, (7, 7)), small)
+    padded = cv2.copyMakeBorder(np.minimum(dark, 42), 22, 22, 22, 22,
+                                cv2.BORDER_CONSTANT, value=0)
+    u, v = center*scale
+    pattern = cv2.getRectSubPix(padded, (45, 45), (float(u+22), float(v+22)))
+    y, x = np.ogrid[-22:23, -22:23]
+    pattern[(x*x+y*y < 9**2) | (x*x+y*y > 21**2)] = 0
+    score = cv2.matchTemplate(padded, pattern, cv2.TM_CCORR_NORMED)
+    # At radius 20 px the nominal adjacent pitch is 63 px. Search a band,
+    # then refit the measured arc at native resolution for the 2-D overlay.
+    y, x = np.ogrid[:score.shape[0], :score.shape[1]]
+    dx, dy = x-u, y-v
+    rr = dx*dx + dy*dy
+    band = (rr >= 52**2) & (rr <= 74**2) & (np.abs(dy) < 1.8*np.abs(dx))
+    for idx in missing:
+        mask = band & (dx < 0 if idx == 1 else dx > 0)
+        if not mask.any():
+            continue
+        _, peak, _, loc = cv2.minMaxLoc(score, mask=mask.astype('uint8'))
+        if peak < .28:
+            continue
+        cx, cy = np.array(loc)/scale
+        yield idx, dict(x=cx-radius, y=cy-radius, w=radius*2, h=radius*2,
+                        score=0., s4_arc=True)
+
+
+def _s4p_line(centers):
+    """Horizontal reference from 2 or 3 current measured ring centers."""
+    if len(centers) not in (2, 3):
+        return None
+    centers = sorted(centers, key=lambda hit: hit[0][0])
+    angles = []
+    for a, b in zip(centers, centers[1:]):
+        dx, dy = b[0] - a[0]
+        if dx < 32.0 or not .72*a[1] < b[1] < 1.32*a[1]:
+            return None
+        pitch = 2*math.hypot(dx, dy)/(a[1]+b[1])
+        if not (2.55 < pitch < 3.8 or len(centers)==2 and 5.3 < pitch < 7.2):
+            return None
+        angles.append(math.degrees(math.atan2(dy, dx)))
+    if max(abs(a) for a in angles) > 40.0 or max(angles)-min(angles) > 5.0:
+        return None
+    left, right = centers[0][0], centers[-1][0]
+    dx,dy = right-left
+    angle = round(10*math.degrees(math.atan2(dy,dx)))
+    return len(centers), angle, tuple(map(round,left)), tuple(map(round,right))
+
+
+def _s4p_packet(measurements, token, seq, elapsed_ms, line=None):
+    # Only R2 carries a PnP position. The unused R1 pair carries optional
+    # line angle (0.1 degree, right lower = positive) and center count (2/3).
+    # Mask remains the measured PnP slots; older receivers ignore this pair.
+    mask = 0
+    values = []
+    for i in range(1,4):
+        if i==2 and i in measurements:
+            xy,rms,_ = measurements[i]
+            mask |= 1 << (i-1)
+            x,y = (int(round(float(a)*10)) for a in xy)
+            values.extend([(x>>8)&255,x&255,(y>>8)&255,y&255])
+        elif i==1 and line is not None:
+            count,angle,_,_ = line
+            values.extend([(angle>>8)&255,angle&255,0,count])
+        else:
+            values.extend([0]*4)
+    body = [_s4p_CMD,token&255,seq&255,mask,min(255,max(0,int(elapsed_ms)))] + values
+    return bytes([0x66]+body+[sum(body)&255,0x77])
+
+
+# S4 between detector passes. Templates can only locate a search window.
+# Every reported pose needs current pixels, printed strokes and a new solvePnP.
+_S4_SCAN = np.arange(-5, 6, dtype=np.float32)
+_S4_REF = np.append(cv2.undistortPoints(
+    np.array([[[RAW_REF_X_640, RAW_REF_Y_640]]], np.float64),
+    _s4p_K, _s4p_DIST).reshape(2), 1.)
+
+
+def _s4_dark(gray):
+    half = cv2.resize(gray, (320, 240), interpolation=cv2.INTER_AREA)
+    return cv2.subtract(cv2.blur(half, (5, 5)), half)
+
+
+class _S4Arc:
+    def __init__(self, dark, d):
+        self.c = np.array([d["cx"], d["cy"]], np.float32)
+        self.last = self.c.copy()
+        self.r = max(d["w"], d["h"]) * .5
+        self.box = {k:v for k,v in d.items() if not k.startswith("_")}
+        self.rv, self.tv = d.get("_rv"), d.get("_tv")
+        old_c = cv2.fitEllipse(d["_edge"].astype("f"))[0]
+        self.base_x,self.base_y = old_c
+        u, v = (int(t*.5) for t in self.c)
+        size = int(self.r*.43)
+        x, y = max(0,u-size), max(0,v-size)
+        self.window = dark[y:v+size+1, x:u+size+1].copy()
+        self.origin = (x, y)
+        pts = d["_edge"].astype(np.float32)
+        step = max(1, len(pts)//30)
+        pts = pts[::step]
+        self.obj = np.ascontiguousarray(d["_obj"][::step]) if "_obj" in d else None
+        rays = pts-self.c
+        norm = np.sqrt((rays*rays).sum(axis=1))[:,None]
+        rays /= norm
+        # Outer transition plus 2 inner dark strokes and their light gaps.
+        radial = np.concatenate([norm+_S4_SCAN, norm*np.array(
+            [[73.5,78.,83.5,88.]],dtype=np.float32)/95.],axis=1)
+        self.mx = self.c[0]+rays[:,0:1]*radial
+        self.my = self.c[1]+rays[:,1:2]*radial
+        self.rows = np.arange(len(pts))
+        self.pts, self.rays = pts, rays
+
+    def read(self, gray, dark):
+        x0,y0 = self.origin
+        px,py = self.last-self.c
+        x,y = x0+int(round(px*.5)), y0+int(round(py*.5))
+        h,w = self.window.shape
+        x1,y1 = max(0,x-11),max(0,y-11)
+        area = dark[y1:y+h+11, x1:x+w+11]
+        if area.shape[0]<h or area.shape[1]<w:
+            return None
+        score = cv2.matchTemplate(area, self.window, cv2.TM_CCOEFF_NORMED)
+        _,peak,_,loc = cv2.minMaxLoc(score)
+        if not peak >= .42:
+            return None
+        dx,dy = 2*(x1+loc[0]-x0),2*(y1+loc[1]-y0)
+        prof = cv2.remap(gray, self.mx+dx, self.my+dy, cv2.INTER_LINEAR).astype(np.float32)
+        grad = prof[:,2:11]-prof[:,:9]
+        i = grad[:,1:8].argmax(axis=1)+1
+        rows = self.rows
+        a,b,c = grad[rows,i-1],grad[rows,i],grad[rows,i+1]
+        ok = (b>20.) & (prof[:,10] > prof[rows,i]+10.)
+        n = np.count_nonzero(ok)
+        if n < max(20,.65*len(rows)):
+            return None
+        strokes = (prof[:,12]-prof[:,11]>14.) | (prof[:,14]-prof[:,13]>14.)
+        if np.count_nonzero(strokes & ok)<.43*n:
+            return None
+        delta = i-4 + np.clip(.5*(c-a)/np.maximum(2*b-a-c,1.),-.5,.5)
+        pts = (self.pts + (dx,dy) + self.rays*delta[:,None])[ok]
+        # One native ellipse fit removes occasional edges on the claw.
+        (cx,cy),axes,theta = cv2.fitEllipse(pts.astype('f'))
+        if abs(cx-self.c[0]-dx)>3.6 or abs(cy-self.c[1]-dy)>3.6:
+            return None
+        if min(axes)<1.5*self.r or max(axes)>2.3*self.r:
+            return None
+        if not (0<=cx<640 and 0<=cy<480):
+            return None
+        self.last[:] = cx,cy
+        r = round(sum(axes)*.25)
+        ix,iy = round(cx),round(cy)
+        x0,y0 = max(0,ix-r),max(0,iy-r)
+        x1,y1 = min(639,ix+r),min(479,iy+r)
+        box = dict(self.box, x=x0,y=y0,w=x1-x0,h=y1-y0,cx=ix,cy=iy,
+                   observed_edges=(x0,y0,x1,y1))
+        if self.obj is None:
+            return None,box   # Pixel-only side ring or IDLE preview.
+        # A circle's in-plane rotation is free. The re-detected ellipse gives
+        # subpixel tangential correspondence along each measured normal.
+        sx,sy = cx-self.base_x,cy-self.base_y
+        nx,ny = self.rays[ok].T
+        arc = (sx-dx)*ny - (sy-dy)*nx
+        pts[:,0] += ny*arc
+        pts[:,1] -= nx*arc
+        obj = self.obj[ok]
+        if hasattr(cv2, "SOLVEPNP_IPPE"):
+            good,rv,tv = cv2.solvePnP(obj,pts,_s4p_K,_s4p_DIST,flags=cv2.SOLVEPNP_IPPE)
+        else:
+            t_guess = self.tv.copy()
+            t_guess[0,0] += sx*self.tv[2,0]/_s4p_K[0,0]
+            t_guess[1,0] += sy*self.tv[2,0]/_s4p_K[1,1]
+            good,rv,tv = cv2.solvePnP(obj,pts,_s4p_K,_s4p_DIST,
+                                      self.rv.copy(),t_guess,True,flags=cv2.SOLVEPNP_ITERATIVE)
+        if not good or abs(tv[2,0]-self.tv[2,0])>18.:
+            return None
+        fit = cv2.projectPoints(obj,rv,tv,_s4p_K,_s4p_DIST)[0].reshape(-1,2)
+        rms = cv2.norm(fit,pts,cv2.NORM_L2) / math.sqrt(n)
+        normal = cv2.Rodrigues(rv)[0][:,2]
+        if not (rms <= 1.25 and normal[2]>.90):
+            return None
+        t = tv.ravel()
+        delta = t-_S4_REF*((normal@t)/(normal@_S4_REF))
+        # The same planar basis as the full solver, with delta dot normal = 0.
+        scale = math.hypot(normal[1],normal[2])
+        xy = np.array([delta[0]/scale,
+                       (delta[1]*normal[2]-delta[2]*normal[1])/scale])
+        if not math.hypot(*xy)<420.:
+            return None
+        return (xy,rms,t[2]),box
+
+
+class S4Tracker:
+    """Keep assigned image slots across requests. Only R2 yields a control value."""
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.arcs = {}
+        self.pos = {}        # Search regions (cx,cy,r), never a saved PnP value.
+        self.line = None
+        self.entering = False
+        self.until = self.last = self.retry = 0.
+        self.frames = 0
+
+    def change(self, old, new):
+        if new<0 or old==-1:
+            self.clear()
+        self.entering = old==0 and new>0
+        # Each new token forces a fresh full measurement. IDLE stops solving
+        # immediately, while independent 2-D preview boxes may still be shown.
+        self.arcs = {}
+        self.until = 0.
+
+    def _advance(self, boxes, now):
+        if not boxes:
+            return
+        # Estimate only a translation of the search windows. No estimate is
+        # transmitted or drawn. A missing ring needs fresh edges to reappear.
+        same = [k for k in boxes if k in self.pos]
+        if same:
+            dx = sum(boxes[k]["cx"]-self.pos[k][0] for k in same)/len(same)
+            dy = sum(boxes[k]["cy"]-self.pos[k][1] for k in same)/len(same)
+            for k,(x,y,r) in self.pos.items():
+                if k not in boxes:
+                    self.pos[k] = (x+dx,y+dy,r)
+        for k,b in boxes.items():
+            self.pos[k] = (b["cx"],b["cy"],.5*max(b["w"],b["h"]))
+        self.last = now
+
+    def _slot(self, x,y,r):
+        # Under half a pitch, measured from the previous physical slot.
+        matches = [k for k,(u,v,s) in self.pos.items()
+                   if .72*s<r<1.32*s and math.hypot(x-u,y-v)<1.15*s]
+        return matches[0] if len(matches)==1 else 0
+
+    def _probe(self, gray, k, dx,dy):
+        x,y,r = self.pos[k]
+        x,y = x+dx,y+dy
+        if not (-10<x<650 and -10<y<490):
+            return None
+        h = _s4p_ring(gray,dict(x=x-r,y=y-r,w=2*r,h=2*r,score=0.,s4_arc=True))
+        if h and self._slot(*h[0],h[1])==k:
+            return h
+        return None
+
+    def _locate(self, gray, rings, now):
+        hits = []
+        for d in sorted(rings,key=lambda b:-b["score"])[:6]:
+            h = _s4p_ring(gray,d)
+            if h and not any(math.hypot(*(other[0]-h[0]))<.5*h[1] for other in hits):
+                hits.append(h)
+        hits.sort(key=lambda h:h[0][0])
+        self.line = _s4p_line([(h[0],h[1]) for h in hits])
+        # Three consistent physical circles fix the numbering even when all
+        # detector classes are identical. A single R2 is sufficient as well.
+        if (len(hits)==3 and _s4p_adjacent(hits[0],hits[1])
+                and _s4p_adjacent(hits[1],hits[2])
+                and math.hypot(*(hits[0][0]+hits[2][0]-2*hits[1][0]))<.5*hits[1][1]):
+            return {1:hits[0],2:hits[1],3:hits[2]}
+        found = {}
+        if self.pos:
+            # In motion the YOLO class is not allowed to rename a track.
+            for h in hits:
+                k = self._slot(*h[0],h[1])
+                if k and k not in found:
+                    found[k] = h
+            if now-self.last<=.50:
+                dx = dy = 0.
+                if found:
+                    dx = sum(h[0][0]-self.pos[k][0] for k,h in found.items())/len(found)
+                    dy = sum(h[0][1]-self.pos[k][1] for k,h in found.items())/len(found)
+                for k in self.pos:
+                    if k not in found:
+                        h = self._probe(gray,k,dx,dy)
+                        if h:
+                            found[k] = h
+        else:
+            # Endpoints about two pitches apart cannot be R2. Test the
+            # middle region using fresh pixels only, with no guessed pose.
+            if len(hits)==2:
+                left,right = hits
+                r = .5*(left[1]+right[1])
+                if 5.3*r < math.hypot(*(right[0]-left[0])) < 7.2*r:
+                    x,y = .5*(left[0]+right[0])
+                    mid = _s4p_ring(gray,dict(x=x-r,y=y-r,w=2*r,h=2*r,score=0.,s4_arc=True))
+                    if mid and _s4p_adjacent(left,mid) and _s4p_adjacent(mid,right):
+                        return {1:left,2:mid,3:right}
+                    return {}
+            # One wrong class can still locate the middle of a complete row.
+            # A lone unidentified side must never be promoted to R2.
+            mid = [h for h in hits if h[2].get("label")=="circle2"]
+            if len(mid)==1:
+                found[2] = mid[0]
+            elif len(hits)==1:
+                found[2] = hits[0]
+        # A side may first enter the image just as the calibrated R2
+        # disappears. The previous centre can disambiguate its 2-D label
+        # without contributing anything to the current control packet.
+        if 2 not in found and 2 in self.pos and now-self.last<=.50:
+            x,y,r = self.pos[2]
+            last_mid = (np.array([x,y]),r)
+            for h in hits:
+                if 1 not in self.pos and _s4p_adjacent(h,last_mid):
+                    found[1] = h
+                if 3 not in self.pos and _s4p_adjacent(last_mid,h):
+                    found[3] = h
+        if 2 in found:
+            middle = found[2]
+            for h in hits:
+                if 1 not in self.pos and _s4p_adjacent(h,middle):
+                    found[1] = h
+                if 3 not in self.pos and _s4p_adjacent(middle,h):
+                    found[3] = h
+            # Optional preview recovery only. No side is required to accept R2.
+            missing = [k for k in (1,3) if k not in found and k not in self.pos]
+            if missing:
+                try:
+                    for k,seed in _s4p_side_seeds(gray,middle,missing):
+                        h = _s4p_ring(gray,seed)
+                        if h and (_s4p_adjacent(h,middle) if k==1 else _s4p_adjacent(middle,h)):
+                            found[k] = h
+                except _S4_BAD_FIT:
+                    pass
+            if not self.pos and middle[2].get("label")!="circle2" and len(found)!=3:
+                return {}
+        return found
+
+    def _start(self, k, hit, dark, active, boxes, values):
+        b = _s4p_box(k,hit)
+        boxes[k] = b
+        if active and k==2:
+            try:
+                val = _s4p_r2(b)
+            except _S4_BAD_FIT:
+                val = None
+            if val is None:
+                return
+            values[2] = val
+        try:
+            self.arcs[k] = _S4Arc(dark,b)
+        except _S4_BAD_FIT:
+            pass
+
+    def measure(self, frame, detections, now, active):
+        self.line = None
+        rings = [d for d in detections if d["label"] in RING_LABELS and d["score"]>=.25]
+        detections[:] = [d for d in detections if d["label"] not in RING_LABELS]
+        if frame.shape[:2]!=(480,640):
+            self.clear()
+            return {}
+        if self.entering and now-self.last>.50:
+            self.clear()    # The arm may have moved since pre-calibration preview.
+        self.entering = False
+        gray = cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+        found = self._locate(gray,rings,now)
+        # The geometric probes may recover additional current side rings.
+        measured_line = _s4p_line([(h[0],h[1]) for h in found.values()])
+        if measured_line is not None and (self.line is None or measured_line[0] >= self.line[0]):
+            self.line = measured_line
+        self.arcs = {}
+        boxes,values = {},{}
+        if found:
+            dark = _s4_dark(gray)
+            for k,h in found.items():
+                self._start(k,h,dark,active,boxes,values)
+            self._advance(boxes,now)
+            detections.extend(boxes[k] for k in sorted(boxes))
+        # Only a current detector observation can be marked ROI. It never
+        # enables a UART slot when the edge / pose checks fail.
+        for d in rings:
+            x,y = d["x"]+d["w"]*.5,d["y"]+d["h"]*.5
+            r = max(d["w"],d["h"])*.5
+            if any(math.hypot(x-b["cx"],y-b["cy"])<r for b in boxes.values()):
+                continue
+            k = self._slot(x,y,r)
+            if not k or k not in boxes:
+                detections.append(dict(d,label=RING_LABELS[k-1] if k else "ring?",
+                                       cx=round(x),cy=round(y),s4_roi=True))
+        self.frames = 0
+        self.retry = now+.14
+        self.until = now+(.85 if 2 in boxes and (not active or 2 in values) else .32)
+        return values
+
+    def follow(self, frame, now, active):
+        self.line = None
+        if (not self.arcs or now>=self.until or now-self.last>.22
+                or self.frames>=15 or frame.shape[:2]!=(480,640)):
+            return None
+        gray = cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+        dark = _s4_dark(gray)
+        values,boxes,lost = {},{},[]
+        for k,arc in self.arcs.items():
+            try:
+                h = arc.read(gray,dark)
+            except _S4_BAD_FIT:
+                h = None
+            if h is None:
+                lost.append(k)
+                continue
+            val,boxes[k] = h
+            if k==2 and active and val is not None:
+                values[2] = val
+        if not boxes:
+            return None
+        for k in lost:
+            del self.arcs[k]
+        # Retry only the missing track. Other IDs survive an occlusion.
+        retry_all = lost or now>=self.retry
+        if len(boxes)<len(self.pos) and (retry_all or (active and 2 not in boxes)):
+            dx = sum(b["cx"]-self.pos[k][0] for k,b in boxes.items())/len(boxes)
+            dy = sum(b["cy"]-self.pos[k][1] for k,b in boxes.items())/len(boxes)
+            for k in self.pos:
+                if k not in boxes and (k==2 or retry_all):
+                    h = self._probe(gray,k,dx,dy)
+                    if h:
+                        self._start(k,h,dark,active,boxes,values)
+            if retry_all:
+                self.retry = now+.14
+        self._advance(boxes,now)
+        self.line = _s4p_line([(np.array([b["cx"],b["cy"]]),.5*max(b["w"],b["h"]))
+                               for b in boxes.values()])
+        self.frames += 1
+        return values,[boxes[k] for k in sorted(boxes)]
+
+
+_s4_print_at = 0.
+
+
+def stage4_measure(frame, detections, tracker, captured, active):
+    global _s4_print_at
+    try:
+        observed = tracker.measure(frame,detections,captured,active)
+    except _S4_BAD_FIT as exc:
+        print("[S4] R2 rejected",exc)
+        tracker.until = 0.
+        tracker.line = None
+        observed = {}
+    if active and captured >= _s4_print_at:
+        _s4_print_at = captured+1.
+        if 2 in observed:
+            print("[S4] mask=2 R2(%+.1f,%+.1f) mm" % tuple(observed[2][0]))
+        else:
+            print("[S4] mask=0 R2 missing")
+    return observed
+
+
+def stage4_reply(observed, token, seq, captured, line=None):
+    elapsed = round((pytime.monotonic() - captured) * 1000)
+    payload = _s4p_packet(observed, token, seq, elapsed, line)
+    if _uart is not None:
+        try:
+            _uart.write(payload)
+        except OSError:
+            pass
+    return observed
+
+
+def _s4_draw_line(show, line):
+    if line is None:
+        return
+    count, angle, left, right = line
+    color = (0,255,0) if abs(angle) <= 10 else (0,180,255)
+    cv2.line(show, left, (right[0],left[1]), (255,255,255), 1)
+    cv2.line(show, left, right, color, 2)
+    cv2.putText(show, "LINE %+.1f deg (%d)" % (angle*.1,count), (10,30),
+                cv2.FONT_HERSHEY_SIMPLEX,.65,color,2)
 
 
 def uart_send_ring(detections, width, height, ring):
@@ -1967,7 +2657,7 @@ def open_usb_camera(wait_seconds=10):
 STREAM_HTML = """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>MaixCAM2 YOLO 图传</title></head>
 <body style="margin:0;background:#111;text-align:center">
-<h3 style="color:#ddd;font-family:sans-serif">MaixCAM2 · USB摄像头 YOLO 识别图传</h3>
+<h3 style="color:#ddd;font-family:sans-serif">MaixCAM2 · USB摄像头原始图传</h3>
 <img src="/stream" alt="stream" style="max-width:100%">
 </body></html>"""
 
@@ -1987,9 +2677,61 @@ def push_frame(stream, frame):
         stream.write(img)
 
 
+class S4Video:
+    """Only the newest frame waits for JPEG encoding. Never delay UART."""
+    def __init__(self, stream):
+        self.stream = stream
+        self.active = None
+        self.frames = deque(maxlen=1)
+        self.count = 0
+        self.disabled = False
+
+    def _run(self):
+        try:
+            while self.running:
+                self.wake.wait(.15)
+                self.wake.clear()
+                if self.running and self.frames:
+                    frame = self.frames.popleft()
+                    push_frame(self.stream, frame)
+                    self.count += 1
+        except Exception as exc:
+            print("[S4] MJPEG worker stopped", exc)
+            self.disabled = True
+
+    def put(self, frame):
+        if self.active is None and not self.disabled:
+            try:
+                import threading
+                self.wake = threading.Event()
+                self.running = True
+                self.active = threading.Thread(target=self._run, daemon=True)
+                self.active.start()
+            except Exception as exc:
+                print("[S4] MJPEG synchronous fallback", exc)
+                self.disabled = True
+                self.active = None
+        if self.disabled:
+            push_frame(self.stream, frame)
+            self.count += 1
+        else:
+            self.frames.append(frame)
+            self.wake.set()
+
+    def stop(self):
+        if self.active is not None:
+            self.running = False
+            self.wake.set()
+            self.active.join()
+            self.active = None
+            self.frames.clear()
+
+
 def main():
+    print("[S4] v1.0.35 PnP built-in 640x480 | visual heading before R2 | fixed arm")
     cap = None
     stream = None
+    s4_video = None
     qr_cam = None
     usb_role_before_app = None
     try:
@@ -2087,6 +2829,13 @@ def main():
         ring_nearest = False
         material_nearest = False
         stage3_mode = 0
+        pnp_token = pnp_seq = 0
+        s4_tracker = S4Tracker()
+        s4_video = S4Video(stream)
+        s4_session = None
+        s4_ok = s4_full = s4_fast = s4_r2_px = 0
+        s4_camera_ms = s4_vision_ms = s4_display_ms = 0.
+        s4_last_mask = 0
         box_filter = DetectionBoxFilter()
         while not app.need_exit():
             uart_camera_ready_tick()
@@ -2097,6 +2846,7 @@ def main():
                 command = None
             if command is not None:
                 mode, color = command
+                pnp_token = color if mode == CMD_STAGE4_PNP else 0
                 stage3_mode = mode if mode in (CMD_STAGE3, CMD_STAGE3_OBJECTS) else 0
                 material_nearest = mode == RAW_TYPE_V and color == RAW_NEAREST
                 if mode == CMD_MODE_RING_NEAREST:
@@ -2121,7 +2871,7 @@ def main():
                     if _raw_watch["color"]:
                         print("[RAW] 收到 IDLE，停止物料追踪")
                     raw_watch_set(_raw_watch, 0, False, pytime.monotonic())
-                elif ring_watch:
+                elif ring_watch or pnp_token:
                     raw_watch_set(_raw_watch, 0, False, pytime.monotonic())
 
             # ---- 自动扫码：到点触发（前 AUTO_QR_DELAY_S 秒仍是识别物料模式）----
@@ -2138,6 +2888,9 @@ def main():
             # ---- 扫码请求（STM32 或定时触发）----
             if _QR_REQUEST["flag"]:
                 box_filter.tracks.clear()
+                pnp_token = 0
+                s4_tracker.clear()
+                s4_video.stop()
                 ring_watch = 0
                 ring_nearest = False
                 material_nearest = False
@@ -2194,11 +2947,14 @@ def main():
                     disp.show(idle)  # 刷新占位画面，避免黑屏
                 continue
 
+            read_at = pytime.monotonic()
             ret, frame = cap.read()
             captured = pytime.monotonic()
             if not ret or frame is None:
+                s4_tracker.until = 0.
                 fails += 1
                 if fails >= 10:
+                    s4_tracker.clear()
                     box_filter.tracks.clear()
                     print("      摄像头掉线，重新等待...")
                     try:
@@ -2211,48 +2967,80 @@ def main():
                 continue
             fails = 0
 
-            # YOLO 逐帧推理 + 按原工程逻辑画框、坐标
-            tracked_label = None if ring_nearest or material_nearest else (
-                RING_LABELS[ring_watch - 1] if ring_watch in (1, 3) else _raw_watch["label"])
-            detections = yolo_detections(detector, labels, frame, tracked_label)
-
-            if stage3_mode or material_nearest or ring_watch or any(item["label"] == _raw_watch["label"] and
-                   item["score"] >= MATERIAL_MIN_SCORE for item in detections):
-                _raw_watch["crop_candidate"] = None
+            # Fresh solve for each captured frame. No reuse across commands.
+            session = (pnp_token if pnp_token else
+                       0 if not (stage3_mode or ring_watch or material_nearest or _raw_watch["color"]) else -1)
+            if session != s4_session:
+                s4_tracker.change(s4_session,session)
+                s4_session = session
+            observed = None
+            fast = s4_tracker.follow(frame, captured, bool(pnp_token)) if session>=0 else None
+            if fast is not None:
+                observed, detections = fast
+                selected = None
+                if pnp_token:
+                    pnp_seq = (pnp_seq + 1) & 255
+                    stage4_reply(observed, pnp_token, pnp_seq, captured, s4_tracker.line)
             else:
-                recovered = recover_cropped_target(detector, labels, frame, _raw_watch,
-                                                   pytime.monotonic())
-                if recovered is not None:
-                    detections.append(recovered)
-            detections = box_filter.update(detections, pytime.monotonic())
-            frame_height, frame_width = frame.shape[:2]
-            if stage3_mode:
-                selected, objects = stage3_send(_raw_watch, detections, frame, captured, stage3_mode)
-            elif ring_watch:
-                if ring_nearest:
-                    selected = uart_send_ring_nearest(detections, frame_width, frame_height)
+                # Detect on entry, after loss and periodically to check identity.
+                tracked_label = None if ring_nearest or material_nearest else (
+                    RING_LABELS[ring_watch - 1] if ring_watch in (1, 3) else _raw_watch["label"])
+                detections = yolo_detections(detector, labels, frame, tracked_label)
+
+                if pnp_token or stage3_mode or material_nearest or ring_watch or any(item["label"] == _raw_watch["label"] and
+                       item["score"] >= MATERIAL_MIN_SCORE for item in detections):
+                    _raw_watch["crop_candidate"] = None
                 else:
-                    selected = uart_send_ring(detections, frame_width, frame_height, ring_watch)
-            elif material_nearest:
-                selected = raw_send_nearest(detections, frame_width, frame_height)
-            else:
-                selected = raw_watch_send(_raw_watch, detections, frame_width, frame_height,
-                                          pytime.monotonic())
-
+                    recovered = recover_cropped_target(detector, labels, frame, _raw_watch,
+                                                       pytime.monotonic())
+                    if recovered is not None:
+                        detections.append(recovered)
+                # IDLE still draws independent current pixel boxes, with no PnP.
+                preview_rings = session==0 and (bool(s4_tracker.pos) or
+                                  any(d["label"] in RING_LABELS for d in detections))
+                if preview_rings:
+                    observed = stage4_measure(frame,detections,s4_tracker,captured,False)
+                    rings = [d for d in detections if d.get("s4_ring") or d.get("s4_roi")]
+                    other = [d for d in detections if not (d.get("s4_ring") or d.get("s4_roi"))]
+                    detections = box_filter.update(other, pytime.monotonic()) + rings
+                elif not pnp_token:
+                    detections = box_filter.update(detections, pytime.monotonic())
+                frame_height, frame_width = frame.shape[:2]
+                if pnp_token:
+                    pnp_seq = (pnp_seq + 1) & 255
+                    observed = stage4_measure(frame,detections,s4_tracker,captured,True)
+                    stage4_reply(observed,pnp_token,pnp_seq,captured,s4_tracker.line)
+                    selected = None
+                elif stage3_mode:
+                    selected, objects = stage3_send(_raw_watch, detections, frame, captured, stage3_mode)
+                elif ring_watch:
+                    if ring_nearest:
+                        selected = uart_send_ring_nearest(detections, frame_width, frame_height)
+                    else:
+                        selected = uart_send_ring(detections, frame_width, frame_height, ring_watch)
+                elif material_nearest:
+                    selected = raw_send_nearest(detections, frame_width, frame_height)
+                else:
+                    selected = raw_watch_send(_raw_watch, detections, frame_width, frame_height,
+                                              pytime.monotonic())
+            s4_frame = observed is not None
+            if s4_frame:
+                s4_last_mask = sum(1 << (k-1) for k in observed)
+                s4_ok += int(bool(observed))
+                s4_r2_px += int(any(d.get("s4_ring") and d["label"]=="circle2" for d in detections))
+                s4_fast += int(fast is not None)
+                s4_full += int(fast is None)
+                s4_camera_ms += 1000*(captured-read_at)
+                s4_vision_ms += 1000*(pytime.monotonic()-captured)
+            drawing_at = pytime.monotonic()
             show = frame.copy()
             for item in detections:
                 if item["score"] >= MATERIAL_MIN_SCORE or item["label"] not in MATERIAL_LABELS:
                     draw_detection(show, item, selected=item is selected)
             if selected and selected["score"] < MATERIAL_MIN_SCORE:
                 draw_detection(show, selected, selected=True)
-
-            frame_count += 1
-            now = pytime.monotonic()
-            if now - fps_last >= 5.0:
-                fps = frame_count / (now - fps_last)
-                frame_count = 0
-                fps_last = now
-                print("FPS:%.1f DET:%d" % (fps, len(detections)))
+            if s4_frame:
+                _s4_draw_line(show, s4_tracker.line)
 
             # 本地屏幕显示带识别框的画面（容错）
             if disp is not None:
@@ -2262,9 +3050,33 @@ def main():
                     disp = None
                     print("      本地显示中断，改用纯图传")
 
-            stream_tick += 1
-            if stream_tick % STREAM_EVERY == 0:
-                push_frame(stream, show)  # 图传画面也带识别框
+            if s4_frame:
+                s4_display_ms += 1000*(pytime.monotonic()-drawing_at)
+                s4_video.put(show if s4_tracker.line is not None else frame)
+            else:
+                s4_video.stop()
+                stream_tick += 1
+                if stream_tick % STREAM_EVERY == 0:
+                    push_frame(stream, frame)
+
+            frame_count += 1
+            now = pytime.monotonic()
+            if now - fps_last >= (3. if s4_full+s4_fast else 5.):
+                dt = now - fps_last
+                fps = frame_count / dt
+                n = s4_full + s4_fast
+                if n:
+                    print("[S4] FPS:%.1f PnP:%.1f R2px:%.1f MJPEG:%.1f mask=%d full=%d fast=%d "
+                          "read=%.1fms vision=%.1fms display=%.1fms" %
+                          (fps, s4_ok/dt, s4_r2_px/dt, s4_video.count/dt,
+                           s4_last_mask, s4_full, s4_fast, s4_camera_ms/n,
+                           s4_vision_ms/n, s4_display_ms/n))
+                else:
+                    print("FPS:%.1f DET:%d" % (fps, len(detections)))
+                s4_ok = s4_full = s4_fast = s4_r2_px = 0
+                s4_video.count = frame_count = 0
+                s4_camera_ms = s4_vision_ms = s4_display_ms = 0.
+                fps_last = now
 
     except KeyboardInterrupt:
         pass
@@ -2272,6 +3084,8 @@ def main():
         print("运行异常:", exc)
     finally:
         uart_camera_not_ready()
+        if s4_video is not None:
+            s4_video.stop()
         if cap is not None:
             try:
                 cap.release()

@@ -29,8 +29,6 @@ volatile uint8_t tower_sim_mode = 0;
 #define TL_ACC_DIZUO   200
 #define TL_ACC_SHENG   242
 /* 底座带 2.5 齿轮，命令角度要乘补偿；且方向与底座反 */
-#define TL_DIZUO_FEN      2.0f
-#define TL_DIZUO_CHILUN   2.5f
 #define TL_ACC_QIANHOU 200    /* 前后伸缩轴加速度档位 */
 
 void tower_lift_set_enabled(uint8_t enabled)
@@ -50,33 +48,9 @@ void tower_lite_init(void)
 
 volatile int16_t tower_lite_home_ack[2];
 static int32_t tower_lite_home_start[2];
-
-uint8_t tower_lite_home_submit(void)
-{
-    const uint8_t addr[2] = {TL_ADDR_QIANHOU, TL_ADDR_DIZUO};
-    const uint8_t mode[2] = {TL_HOME_QIANHOU_MODE, TL_HOME_DIZUO_MODE};
-    uint8_t sent = 1U;
-
-    /* 沿用省赛工程的使能顺序及回零模式，动作间留出串口通信间隔。 */
-    for (uint8_t i = 0U; i < 2U; ++i)
-    {
-        TTL_Emm_V5_En_Control(addr[i], true, false);
-        osDelay(25U);
-    }
-    for (uint8_t i = 0U; i < 2U; ++i)
-    {
-        tower_lite_home_ack[i] = -1; /* 本流程未读取驱动器回复。 */
-        if (!TTL_Emm_V5_Origin_Trigger(addr[i], mode[i], false))
-            sent = 0U;
-        osDelay(25U);
-    }
-    return sent;
-}
-
-static uint8_t tower_home_acknowledged(int16_t ack)
-{
-    return ack == 0x02 || ack == 0x12 || ack == 0x9F;
-}
+volatile int16_t tower_lite_home_status[2];
+volatile int32_t tower_lite_home_position[2];
+volatile uint8_t tower_lite_home_fault;
 
 uint8_t tower_lite_home(void)
 {
@@ -102,22 +76,19 @@ uint8_t tower_lite_home(void)
         tower_lite_home_ack[i] = ack;
         osDelay(25U);
     }
-    return tower_home_acknowledged(tower_lite_home_ack[0]) &&
-           tower_home_acknowledged(tower_lite_home_ack[1]);
+    return TTL_Emm_V5_Origin_Acknowledged(tower_lite_home_ack[0]) &&
+           TTL_Emm_V5_Origin_Acknowledged(tower_lite_home_ack[1]);
 }
 
 /* Per axis: raw 0x3B reply (-1 if absent), encoder counts and 0x3A arrival. */
-volatile int16_t tower_lite_home_status[2];
-volatile int32_t tower_lite_home_position[2];
 volatile int8_t tower_lite_home_arrived[2];
-volatile uint8_t tower_lite_home_fault;
 
 uint8_t tower_lite_wait_home(uint32_t timeout_ms)
 {
     const uint8_t addr[2] = {TL_ADDR_QIANHOU, TL_ADDR_DIZUO};
     uint8_t stable[2] = {0U, 0U};
-    uint8_t started[2] = {tower_home_acknowledged(tower_lite_home_ack[0]),
-                          tower_home_acknowledged(tower_lite_home_ack[1])};
+    uint8_t started[2] = {TTL_Emm_V5_Origin_Acknowledged(tower_lite_home_ack[0]),
+                          TTL_Emm_V5_Origin_Acknowledged(tower_lite_home_ack[1])};
     int32_t previous[2] = {-999999, -999999};
     int32_t initial[2] = {tower_lite_home_start[0], tower_lite_home_start[1]};
     uint32_t start = HAL_GetTick(), last_push_progress = start;
@@ -292,7 +263,7 @@ static void tower_lift_send(int32_t target, uint16_t rpm, uint8_t absolute)
 {
     float angle = fabsf(target * (360.0f / 65536.0f));
     TTL_Emm_V5_Pos_Control_Angle(TL_ADDR_SHENG, target < 0 ? 1U : 0U,
-                                 TL_LIMIT_RPM(rpm, TL_VEL_SHENG), 200U,
+                                 TL_LIMIT_RPM(rpm, (target < 0 ? TL_LIFT_DOWN_RPM : TL_LIFT_UP_RPM)), 200U,
                                  angle, absolute != 0U, false);
     tower_lift_tx_status = ttl_pos_tx_status;
 }
@@ -485,7 +456,7 @@ static uint8_t tower_lift_wait(void)
 
 static uint8_t tower_lift_move_to_count(int32_t start, int32_t target)
 {
-    tower_lift_begin(start, target, 120U);
+    tower_lift_begin(start, target, target < start ? TL_LIFT_DOWN_RPM : TL_LIFT_UP_RPM);
     return tower_lift_wait();
 }
 
@@ -670,7 +641,7 @@ static uint8_t tower_grasp_begin_from_top(float angle_deg)
         return 0U;
     tower_lift_set_enabled(1U);
     HAL_Delay(20U);
-    tower_lift_begin(start, target, 180U);
+    tower_lift_begin(start, target, TL_LIFT_DOWN_RPM);
     return 1U;
 }
 
@@ -707,7 +678,7 @@ uint8_t tower_grasp_update_lower(float angle_deg)
     if (start < deepest - TL_AXIS_TARGET_TOLERANCE_COUNTS ||
         start > tower_drop_dbg_start + TL_AXIS_TARGET_TOLERANCE_COUNTS)
         return 0U;
-    tower_lift_begin(start, (int32_t)lroundf(angle_deg * counts_per_degree), 180U);
+    tower_lift_begin(start, (int32_t)lroundf(angle_deg * counts_per_degree), TL_LIFT_DOWN_RPM);
     return 1U;
 }
 
@@ -746,14 +717,10 @@ uint8_t tower_test_return_to_top(void)
 /* 2: invalid target, 3: sent, 4: 800 ms delay complete, 6: TX failed. */
 volatile uint8_t tower_place_turn_state;
 
-#define TL_PLACE_BASE_RPM 80U
-#define TL_PLACE_PUSH_RPM 120U
-#define TL_PLACE_ACCEL    100U
-
 static uint8_t tower_move_planar(float base_deg, float push_deg, uint8_t during_return)
 {
     tower_place_turn_state = 2U;
-    if (base_deg < TL_PLACE_BASE_DEG || base_deg > TL_BASE_HOME_DEG ||
+    if (base_deg < -TL_TRAY_BASE_MOTOR_DEG || base_deg > TL_BASE_HOME_DEG ||
         push_deg < TL_QIANHOU_HOME_DEG || push_deg > TL_TRAY_PUSH_DEG)
         return 0U;
     if (during_return && goto_xy_back_failed()) return 0U;
@@ -762,10 +729,10 @@ static uint8_t tower_move_planar(float base_deg, float push_deg, uint8_t during_
        original base direction and two-times drive-angle conversion. */
     const ttl_position_command_t commands[2] = {
         {TL_ADDR_DIZUO, base_deg < 0.0f ? 1U : 0U,
-         during_return ? TL_TRAY_RETURN_RPM : TL_PLACE_BASE_RPM,
-         TL_PLACE_ACCEL, fabsf(base_deg) * TL_DIZUO_FEN, true},
-        {TL_ADDR_QIANHOU, 0U, TL_PLACE_PUSH_RPM,
-         TL_PLACE_ACCEL, push_deg, true}
+         during_return ? TL_TRAY_RETURN_RPM : TL_VEL_DIZUO,
+         TL_PLANAR_ACCEL, fabsf(base_deg) * TL_DIZUO_FEN, true},
+        {TL_ADDR_QIANHOU, 0U, TL_VEL_QIANHOU,
+         TL_PLANAR_ACCEL, push_deg, true}
     };
     if (!TTL_EmmV5_SendPositionBatch(commands, 2U))
     {
@@ -786,7 +753,7 @@ stop:
 
 uint8_t tower_place_turn_and_retract(void)
 {
-    return tower_move_planar(TL_PLACE_BASE_DEG, -TL_PLACE_PUSH_DEG, 1U);
+    return tower_move_planar(-TL_TRAY_BASE_MOTOR_DEG, TL_TRAY_PUSH_DEG, 1U);
 }
 
 uint8_t tower_place_return_to_zero(void)
@@ -802,7 +769,7 @@ uint8_t tower_place_lower(void)
         start > tower_drop_dbg_start + TL_AXIS_TARGET_TOLERANCE_COUNTS)
         return 0U;
     int32_t target = tower_drop_dbg_start +
-        (int32_t)lroundf(TL_PLACE_LIFT_DEG * (65536.0f / 360.0f));
+        (int32_t)lroundf(-TL_TRAY_LIFT_DEG * (65536.0f / 360.0f));
     return tower_lift_move_to_count(start, target);
 }
 

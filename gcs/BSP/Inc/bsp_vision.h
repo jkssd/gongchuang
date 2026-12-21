@@ -58,7 +58,7 @@ void BSP_VISION_RequestRing2(void);
 /* 0x12: one image, bits 0..2 = measured slots. Signed 0.1 mm, right/down.
    For R2-only packets, the unused R1 pair may carry the line angle in
    0.1 degrees (right end lower is positive) and the measured center count.
-   Only the MapTask owns this mailbox during the stage 4 test. */
+   0x18 appends 8 side-ring bytes. MapTask owns this mailbox in stages 4 and 5. */
 typedef struct {
     uint32_t rx_ms;
     int16_t u10[3], v10[3];

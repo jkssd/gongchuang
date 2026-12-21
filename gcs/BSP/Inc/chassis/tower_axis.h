@@ -72,6 +72,7 @@ void tower_axis_align_step(uint8_t addr, float degrees);
 /* 开局回零：前后=碰撞回零，底座=单圈单向。
    返回 1=两轴都回复接受（不代表已回零到位）；0=至少一轴未确认 */
 uint8_t tower_axis_home(void);
+extern volatile int16_t tower_home_diag[2]; /* failure-only 0x3B, push / base */
 
 /* 急停三轴 */
 void tower_axis_stop(void);

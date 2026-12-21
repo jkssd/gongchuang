@@ -9,6 +9,8 @@
 #define APP_TRANSFER_PLACE_VISION_ENABLE 0  /* 下降到标定高度后直接放料。 */
 
 #if APP_STAGE4_TRANSFER_ENABLE
+/* Completed sequences, not sensor confirmations of deposited pieces. */
+extern volatile uint8_t v6_retrieved, v6_placed;
 extern volatile uint8_t app_dbg_transfer_cycle;
 extern volatile uint8_t app_dbg_transfer_step;
 extern volatile uint8_t app_dbg_transfer_fault;
@@ -27,6 +29,9 @@ extern volatile uint8_t app_dbg_transfer_ring_reply;
 uint8_t APP_StationaryTransfer_Run(const uint8_t colors[3], const uint8_t rings[3],
                                   uint8_t retrieve);
 void APP_StationaryTransfer_VerifyTop(void);
-uint8_t APP_StationaryTransfer_RunFixed(const uint8_t colors[3], const uint8_t rings[3]);
+void APP_StationaryTransfer_PrepareTray(uint8_t ring);
+/* Both stations place three pieces. Only processing returns them to the tray. */
+uint8_t APP_StationaryTransfer_RunFixed(const uint8_t colors[3], const uint8_t rings[3],
+                                       uint8_t retrieve);
 
 #endif

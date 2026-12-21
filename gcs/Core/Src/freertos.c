@@ -30,6 +30,8 @@
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
+#include "v7_config.h"
+#include "v7_radar.h"
 /* USER CODE BEGIN PTD */
 
 /* USER CODE END PTD */
@@ -137,6 +139,10 @@ void MX_FREERTOS_Init(void) {
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
+#if V7_RADAR_BENCH
+  const osThreadAttr_t bench={.name="RadarBench",.stack_size=6144,.priority=osPriorityNormal};
+  osThreadNew(v7_bench,NULL,&bench);
+#else
   /* creation of defaultTask */
   defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
 
@@ -152,6 +158,7 @@ void MX_FREERTOS_Init(void) {
   /* creation of TowerTask */
   TowerTaskHandle = osThreadNew(TowerTaskEntry, NULL, &TowerTask_attributes);
 
+#endif
   /* USER CODE BEGIN RTOS_THREADS */
   /* USER CODE END RTOS_THREADS */
 

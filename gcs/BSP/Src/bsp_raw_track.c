@@ -700,7 +700,7 @@ retry_capture:
 
                 if (!return_push_sent)
                 {
-                    tower_qianhou_move_profile(S3_RETURN_PUSH_DEG, 160U);
+                    tower_qianhou_move(S3_RETURN_PUSH_DEG);
                     return_push_sent = ttl_mmcl_tx_status == HAL_OK;
                     push_moving = 1U;
                 }

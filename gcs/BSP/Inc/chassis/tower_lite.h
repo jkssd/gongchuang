@@ -11,8 +11,7 @@ void tower_lite_init(void);
 void tower_lift_set_enabled(uint8_t enabled);
 /* 回零：返回1=两轴都接受命令（不等待动作完成） */
 uint8_t tower_lite_home(void);
-/* 阶段四上电：按省赛回零模式发送两轴指令，返回本地发送结果。 */
-uint8_t tower_lite_home_submit(void);
+extern volatile int16_t tower_lite_home_ack[2];  /* [0] 3 号平推，[1] 1 号底座 */
 /* 等待回零完成：轮询0x3B回零状态标志，返回1=两轴回零完成，0=超时 */
 uint8_t tower_lite_wait_home(uint32_t timeout_ms);
 extern volatile uint8_t tower_lite_home_fault;
@@ -34,10 +33,17 @@ void tower_lite_turn(float angle_deg);
 void tower_planar_wait_delay(uint32_t sent_at);
 uint8_t tower_qianhou_move_timed(float angle_deg);
 
-/* Common tower motor speed settings for stages 3, 4 and 5 (RPM). */
-#define TL_VEL_DIZUO   80U
-#define TL_VEL_QIANHOU 130U
-#define TL_VEL_SHENG   300U
+/* 三、四、五阶段塔吊常规速度（rpm）。只调去料盘的旋转速度时单改第二行。 */
+#define TL_VEL_DIZUO             80U           /* 1 号底座，料盘到 N 号位等 */
+#define TL_TRAY_RETURN_RPM       TL_VEL_DIZUO  /* 1 号底座，转向料盘，可单填 rpm */
+#define TL_VEL_QIANHOU           130U          /* 3 号平推，伸出和收回共用 */
+#define TL_VEL_SHENG             300U          /* 2 号升降，默认上行速度 */
+#define TL_LIFT_UP_RPM           TL_VEL_SHENG  /* 抬爪 */
+#define TL_LIFT_DOWN_RPM         320U          /* 下爪，重试和细调仍用原低速 */
+#define TL_PLANAR_ACCEL          100U          /* 旋转、平推组合指令加速度档位 */
+#define TL_DIZUO_CHILUN          2.5f
+#define TL_DIZUO_FEN             2.0f
+#define TL_S4_DROP_MOTOR_TOL_DEG 10.0f  /* 旋转电机轴角，非机构角 */
 #define TL_LIMIT_RPM(rpm, limit) ((rpm) > (limit) ? (limit) : (rpm))
 
 /* 前后轴转到指定角度(度)，非阻塞 */
@@ -63,20 +69,14 @@ float tower_lite_read_angle(void);
 
 /* 升降轴转到指定角度（0=零位，760=抓料高度），非阻塞 */
 /* Encoder coordinate with the upper reset position defined as zero. */
-#define TL_TRAY_RETURN_RPM       TL_VEL_DIZUO
-/* 料盘取、放使用同一电机轴坐标。底座机构角按 2.5:1 换算。
-   料盘平推独立于地面靶位和收臂用的 TL_QIANHOU_STOW_DEG。 */
+/* 阶段三至五回料盘的底座角只调 TL_TRAY_BASE_MOTOR_DEG（电机轴角，正值）。
+   阶段三用负向电机角，四、五阶段按 2.5:1 换算为机构角，转向相同。
+   平推和升降也共用下列料盘坐标，与圆环、收臂参数相互独立。 */
 #define TL_TRAY_BASE_MOTOR_DEG  410.0f
-#define TL_TRAY_PUSH_DEG        301.5f
+#define TL_TRAY_PUSH_DEG        299.5f
 #define TL_TRAY_LIFT_DEG        510.0f
-#define TL_PICK_BASE_DEG        (TL_TRAY_BASE_MOTOR_DEG / 2.5f)
-#define TL_PICK_LIFT_DEG        TL_TRAY_LIFT_DEG
-#define TL_PICK_PUSH_DEG        TL_TRAY_PUSH_DEG
 #define TL_MOVING_GRASP_LIMIT_DEG (-650.0f) /* 预下降最深位置，最终夹取另用标定角。 */
 #define TL_FIXED_GRASP_TARGET_DEG (-820.6f)  /* 原料区动态抓取最终升降轴角度 */
-#define TL_PLACE_BASE_DEG (-TL_TRAY_BASE_MOTOR_DEG) /* 电机轴角，沿用料盘转向 */
-#define TL_PLACE_PUSH_DEG (-TL_TRAY_PUSH_DEG)
-#define TL_PLACE_LIFT_DEG (-TL_TRAY_LIFT_DEG)
 int32_t tower_qianhou_read_position(void);
 uint8_t tower_qianhou_wait_position(float angle_deg, uint32_t timeout_ms);
 uint8_t tower_grasp_drop_begin(void);

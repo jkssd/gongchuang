@@ -6,6 +6,9 @@
 #include "usart.h"
 #include <string.h>
 
+uint8_t v6_slow_route, v61_transit;
+float v7_track_offset;
+volatile uint8_t v613_nav_reason;
 static void back_motion_poll(void);
 static void back_motion_cancel(void);
 
@@ -640,11 +643,14 @@ uint8_t turn_to_head(float target)
 {
     // 1. 清掉上一段运动。target是场地绝对朝向，单位度。
     Motor_Stop();
+    v613_nav_reason = NAV_OK;
     if (isfinite(target) == 0)
     {
+        v613_nav_reason = NAV_INVALID;
         return 0;
     }
     target = ang_norm(target);
+    const float spin_limit = v6_slow_route ? 1.25f : TURN_WMAX;
     uint32_t t0 = HAL_GetTick();
     uint8_t ok = 0;
     float head = head_deg, err = 0.0f, gyro = 0.0f;
@@ -654,14 +660,15 @@ uint8_t turn_to_head(float target)
     {
         base_pose_delay(5);
         head = head0 + yaw_rel();
-        if (yaw_ready == 0 || yaw_rate_cached(&gyro) == 0)
+        if (yaw_ready == 0 || yaw_rate_cached(&gyro) == 0 || !isfinite(head) || !isfinite(gyro))
         {
+            v613_nav_reason = NAV_GYRO;
             break;
         }
         err = ang_norm(target - head); // 最短方向：270度到0度是左转90度
 
         // 3. 进角度范围就结束；不再停下来等待、超差补转、反复启停。
-        if (fabsf(err) <= TURN_DEG)
+        if (fabsf(err) <= (v61_transit ? 0.4f : TURN_DEG))
         {
             ok = 1;
             break;
@@ -669,13 +676,13 @@ uint8_t turn_to_head(float target)
 
         // 4. 一个连续的角度PD环：P往目标转，D抑制转动惯性，输出做限幅。
         float w = TURN_KP * err * pi / 180.0f - TURN_KD * gyro;
-        if (w > TURN_WMAX)
+        if (w > spin_limit)
         {
-            w = TURN_WMAX;
+            w = spin_limit;
         }
-        if (w < -TURN_WMAX)
+        if (w < -spin_limit)
         {
-            w = -TURN_WMAX;
+            w = -spin_limit;
         }
 
         // 5. 只发自转，不追XY、不叠加平移斜坡；沿用原四轮发送方式。
@@ -694,6 +701,7 @@ uint8_t turn_to_head(float target)
         head_deg -= 360.0f;
     }
 
+    if (!ok && !v613_nav_reason) v613_nav_reason = NAV_TIMEOUT;
     return ok;
 }
 
@@ -804,9 +812,11 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
     // yaw_rate_cached()只检查/取出缓存，不再次访问I2C。
     // start_rate只用于确认角速度有效，本段启动检查不使用它计算运动输出。
     float start_rate;
+    v613_nav_reason = NAV_OK;
     yaw_rel();
     if (yaw_ready == 0 || yaw_rate_cached(&start_rate) == 0)
     {
+        v613_nav_reason = NAV_GYRO;
         Motor_Stop();
 
         return 0;
@@ -820,7 +830,7 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
     uint8_t at_line = 0;                // 漂移到线后锁住平移；即使坐标回到线前也不再走
     uint8_t stop_w = 0;                 // 漂移补角阶段：1=已经急停并保持，0=正在发补角指令
     uint32_t line_time = 0;             // 到线后的起始时刻ms，用于限制补角时间
-    float lvx = 0.0f, lvy = 0.0f;       // 上拍发出的前向/左向速度mm/s；用于卡住检查
+    float best_rem = 0.f;
 
     // 先保存起点和出发朝向；本段的沿线方向固定，不因每拍横向偏差而重新选线。
     if (thdeg > 360.0f)
@@ -838,7 +848,9 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
     const float kw = drift ? DRIFT_KPW : GOTO_KPW;
     const float kd = drift ? DRIFT_KDW : GOTO_KDW;
     float vmax = (drift ? DRIFT_VMAX : GOTO_VMAX) * mm_rpm;
-    const float wmax = drift ? DRIFT_WMAX : GOTO_WMAX;
+    if (v61_transit) vmax=fminf(vmax,260.f*mm_rpm);
+    if (v6_slow_route) vmax=fminf(vmax,100.f*mm_rpm);
+    const float wmax = v6_slow_route ? 2.0f : (drift ? DRIFT_WMAX : GOTO_WMAX);
     const float a = (drift ? DRIFT_ACC : GOTO_ACC) * mm_rpm;
     const float b = (drift ? DRIFT_DEC : GOTO_DEC) * mm_rpm;
     float end = (drift ? DRIFT_END_V : GOTO_END_V) * mm_rpm;
@@ -890,6 +902,9 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
     uint32_t t0 = HAL_GetTick();
     uint32_t t_last = t0;
     uint8_t failed = 0;
+    uint32_t last_progress=t0;
+    best_rem=len;
+    const uint32_t initial_epoch=ops_discontinuities();
 
     // ==================== 2. 每拍梯形速度、横向P和角度PD ====================
     while (1)
@@ -903,11 +918,13 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
         float gyro; // 车头实测Z轴角速度rad/s，已去零偏；filter_ms=0时不叠加软件滤波，左转为正
         if (yaw_rate_cached(&gyro) == 0)
         {
+            v613_nav_reason = NAV_GYRO;
             failed = 1;
             break;
         }
-        if (HAL_GetTick() - t0 >= GOTO_TIMEOUT_MS)
+        if (now - t0 >= GOTO_TIMEOUT_MS && !(v61_transit && move && !drift))
         {
+            v613_nav_reason = NAV_TIMEOUT;
             failed = 1;
             break;
         }
@@ -918,6 +935,17 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
         // rem是误差沿固定行驶方向的投影（mm）；在线前为正，越线后为负。
         // 长段只用rem判到线：即使还剩横向误差，也不会为追到坐标点继续往前走。
         float rem = dx * ux + dy * uy;
+
+        /* Long segments must make measured progress even when the IMU is healthy. */
+        if (initial_epoch != ops_discontinuities()) v613_nav_reason = NAV_GAP;
+        else if (!isfinite(rem) || !isfinite(dist) || !isfinite(h) ||
+                 !isfinite(head) || !isfinite(gyro)) v613_nav_reason = NAV_INVALID;
+        else if (!ops_pose_fresh()) v613_nav_reason = NAV_STALE;
+        if (v613_nav_reason != NAV_OK) { failed=1U; break; }
+        if (move && !at_line && rem>stop_mm) {
+            if (rem < best_rem-3.f) { best_rem=rem; last_progress=now; }
+            else if (now-last_progress>=650U) { v613_nav_reason=NAV_NO_PROGRESS; failed=1U; break; }
+        }
 
         /* 机械臂/识别姿态联动的预摆逻辑随 start_area/tower_task 模块一并移除。
            跑图阶段 identify_mm 恒为 0，本分支不会被触发，保留空判断以维持原结构。 */
@@ -933,7 +961,7 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
             at_line = 1;
             stop_w = 1;                // 刚发过急停，角度合格时直接保持，不重复发停指令
             line_time = HAL_GetTick();
-            v = lvx = lvy = 0.0f;       // 清掉旧平移指令，不触发位置卡死判断
+            v = 0.0f;       // 清掉旧平移指令，不触发位置卡死判断
             dao = 0;
 
             base_pose_delay(5);               // 下一拍重新读取陀螺仪，再开始角度确认/补角
@@ -1064,7 +1092,15 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
             // -dx*uy+dy*ux：剩余误差在“固定行驶方向左侧”的投影mm。
             // c是该方向的纠偏速度mm/s：正值表示目标在线的左侧，需要向左纠偏。
             // 长段kp仅决定横向纠偏，沿线速度由v、a、b、vmax、end决定，不用距离乘kp减速。
-            float c = kp * (-dx * uy + dy * ux);
+            float cross = -dx * uy + dy * ux;
+            /* Keep the planned axis. Feed the lateral residual inherited
+               from the previous leg into the existing mecanum controller. */
+            if (v61_transit) cross += (ux-uy)*v7_track_offset;
+            float c = kp * cross;
+            if (v61_transit) {
+                const float limit=fminf(85.f,0.12f*v);
+                c=fmaxf(-limit,fminf(limit,c));
+            }
             float mx = v * ux - c * uy;         // 合成场地系速度
             float my = v * uy + c * ux;
             vx = mx * cosf(h) + my * sinf(h);   // 再转到车体系，补偿实际偏头
@@ -1220,18 +1256,20 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
         }
         else
         {
+            /* During transit only turn_to_head can request yaw.
+               Station visual alignment keeps its own heading controller. */
+            if (v61_transit) wr = 0.0f;
             car_vel_out(vx, vy, wr, move == 0, motor_acc);
             stop_w = 0;
         }
-        lvx = vx;
-        lvy = vy;
+
 
         // ---------- 2.6 小段/原地转向到位判断 ----------
-        // 小段需dist<15mm且|角度误差|<3度连续20拍；不是长段的终点线判停条件。
+        // 转场小段只控制平移，不能等待已禁用的角度环。工位对中保留原条件。
         // 此条件没有检查角速度阈值，只有漂移到线后的确认才同时检查实测转速。
         if (move == 0)
         {
-            if (dist < 10.0f && fabsf(werr) < 3.0f)
+            if (dist < 10.0f && (v61_transit || fabsf(werr) < 3.0f))
             {
                 dao++;
             }

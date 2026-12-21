@@ -22,6 +22,11 @@ static volatile uint8_t claw_tx_active;
 static uint32_t claw_next_tx_ms;
 #define CLAW_BUS_GAP_MS 10U
 
+uint16_t claw_bus_last_target(void)
+{
+    return claw_bus_dbg_last_position;
+}
+
 static void bus_servo_delay(uint32_t ms)
 {
     if (osKernelGetState() == osKernelRunning) osDelay(ms);
@@ -75,7 +80,7 @@ static uint8_t bus_servo_transmit(uint8_t *frame, uint16_t size)
         if (status == HAL_OK)
         {
             ++claw_bus_dbg_tx_ok;
-            if (frame[4] == BUS_CMD_MOVE_TIME_WRITE)
+            if (frame[2] == CLAW_BUS_ID && frame[4] == BUS_CMD_MOVE_TIME_WRITE)
             {
                 claw_bus_dbg_last_position = (uint16_t)(frame[5] | ((uint16_t)frame[6] << 8));
                 if (claw_bus_dbg_last_position == CLAW_CLOSE_POS) ++claw_bus_dbg_close_tx;

@@ -208,45 +208,28 @@ void tower_axis_init(void)
     ta_dbg_stage = 1;
 }
 
+#include "provincial_home.inc"
+
 /*-------------------------------------------------------------------------------------------------------------------
 //  @brief              开局回零：前后碰撞回零 + 底座单圈单向回零
 //                      只触发回零命令，不等待动作完成。
 //  @return            1=两轴均回复接受；0=至少一轴未确认
 //  @Sample usage:     tower_axis_home();
 //------------------------------------------------------------------------------------------------------------------*/
-volatile int16_t tower_home_flags[4];
 uint8_t tower_axis_home(void)
 {
-    const uint8_t addr[2] = {TA_ADDR_QIANHOU, TA_ADDR_DIZUO};
-    const uint8_t mode[2] = {TA_HOME_QIANHOU_MODE, TA_HOME_DIZUO_MODE};
-    uint8_t accepted = 1;
-
-    /* 回零改变坐标基准，丢弃两轴旧目标及提前放行偏置 */
-    ta_mu_d = ta_mu_q = 0.0f;
-    ta_offset_ok[TA_ADDR_DIZUO] = ta_offset_ok[TA_ADDR_QIANHOU] = 0;
-    ta_early_valid[TA_ADDR_DIZUO] = ta_early_valid[TA_ADDR_QIANHOU] = 0;
-
-    for (uint8_t i = 0; i < 2U; ++i)
-    {
-        TTL_Emm_V5_En_Control(addr[i], true, false);
-    }
-    for (uint8_t i = 0; i < 2U; ++i)
-    {
-        uint8_t reply[4];
-        tower_home_flags[addr[i]] = TTL_EmmV5_Query(addr[i], 0x3B, reply, sizeof(reply)) ?
-                                    (int16_t)reply[2] : -1;
-        if (TTL_Emm_V5_Origin_Trigger_Return(addr[i], mode[i], false) == 0)
-        {
-            accepted = 0;
+    /* One attempt per boot, including a negative answer. */
+    static uint8_t attempted, accepted;
+    if (!MotorUart_Lock(&huart3)) return 0U;
+    if (!attempted) {
+        attempted = 1U;
+        accepted = ta_diao_home();
+        if (!accepted) {
+            tower_lite_home_fault = tower_lite_home_ack[0] != 2 ? 5U : 6U;
+            home_failure_probe();
         }
     }
-    if (!accepted)
-    {
-        for (uint8_t i = 0; i < 2U; ++i)
-            TTL_Emm_V5_Origin_Interrupt(addr[i]);
-        tower_axis_stop();
-    }
-    ta_dbg_stage = 2;
+    MotorUart_Unlock(&huart3);
     return accepted;
 }
 

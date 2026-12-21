@@ -14,6 +14,10 @@ static const uint8_t drive_acc = 0;   // 默认驱动器加速度档位
 
 extern const uint8_t motor_addr[4]; // FL、FR、RL、RR地址，测试与正式控制共用
 
+extern uint8_t v6_slow_route, v61_transit;
+extern float v7_track_offset;
+enum { NAV_OK, NAV_GYRO, NAV_STALE, NAV_NO_PROGRESS, NAV_TIMEOUT, NAV_GAP, NAV_INVALID };
+extern volatile uint8_t v613_nav_reason;
 uint8_t Motor_Enable(void);      // 四轮使能：先清旧运动命令；1=全部发送成功，0=失败并停车
 uint8_t Motor_Release(void);     // 四轮失能：电机轴自由转动（标定 OPS 用）；1=成功
 void    Motor_Stop(void);        // 四轮立即刹车（0xFE）

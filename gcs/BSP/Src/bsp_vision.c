@@ -39,6 +39,9 @@
 #define VIS_BUF_SIZE 32
 #define VIS_PNP 0x12U
 #define VIS_PNP_LEN 20U
+/* Maix 1.0.38+ 可在同一帧尾部附加 8 字节侧环偏移。固定落点只读公共部分。 */
+#define VIS_PNP_EXT 0x18U
+#define VIS_PNP_EXT_LEN 28U
 static vision_pnp_t pnp_frame;
 static uint8_t pnp_token, pnp_have_seq, pnp_new;
 static uint32_t pnp_request_ms;
@@ -153,6 +156,7 @@ static void vision_flush_command(void);
 
 static uint8_t type_to_len(uint8_t t)
 {
+    if (t == VIS_PNP_EXT) return VIS_PNP_EXT_LEN;
     if (t == VIS_PNP) return VIS_PNP_LEN;
     if (t == VIS_RING || t == VIS_RING_NEAREST) return VIS_RING_LEN;
     if (t == VIS_QR || t == VIS_QR_ALT) return VIS_QR_LEN;
@@ -388,7 +392,8 @@ void BSP_VISION_Poll(void)
 
     if (frame[1] == VIS_QR || frame[1] == VIS_QR_ALT)
     {
-        if (n == VIS_QR_LEN)
+        /* 只锁存当前扫码窗口的首个有效码。之后的重发不覆盖下一段任务。 */
+        if (n == VIS_QR_LEN && vision_command_mode == 0x01U && !vision_task_valid)
         {
             if (vision_set_task_code(&frame[2]))
             {
@@ -397,7 +402,8 @@ void BSP_VISION_Poll(void)
             }
         }
     }
-    else if (frame[1] == VIS_PNP && n == VIS_PNP_LEN)
+    else if ((frame[1] == VIS_PNP && n == VIS_PNP_LEN) ||
+             (frame[1] == VIS_PNP_EXT && n == VIS_PNP_EXT_LEN))
     {
         const uint8_t delta = (uint8_t)(frame[3] - pnp_frame.sequence);
         if (requested_ring_mode != VIS_PNP || frame[2] != pnp_token ||
@@ -406,7 +412,8 @@ void BSP_VISION_Poll(void)
         pnp_frame.rx_ms = rx_ms;
         pnp_frame.sequence = frame[3];
         pnp_frame.mask = frame[4];
-        pnp_frame.age_ms = frame[5];
+        /* 115200 8N1，扩展帧按 3 ms 计，比常规帧多 1 ms。 */
+        pnp_frame.age_ms = frame[5] + (n == VIS_PNP_EXT_LEN ? 1U : 0U);
         for (i = 0U; i < 3U; ++i)
         {
             const uint8_t *p = frame + 6U + i * 4U;
@@ -631,6 +638,7 @@ static void vision_send_cmd(uint8_t mode, uint8_t target)
 void BSP_VISION_RequestQR(void)
 {
     /* 模式 1 = 二维码（板载相机），对应原工程 identify_QR_code() */
+    if (vision_command_mode != 0x01U) vision_task_valid = 0U;
     vision_send_cmd(0x01, 0x00);
     vis_dbg_tx_qr++;
 }

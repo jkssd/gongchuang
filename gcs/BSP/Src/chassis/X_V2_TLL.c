@@ -188,11 +188,11 @@ static void ttl_record_rx(uint8_t addr, uint8_t fn, ttl_rx_result_t result,
 
 /* One command and its addressed reply. The receive ring stays armed before,
    during and after TX, including when a higher-priority task preempts us. */
-static bool ttl_exchange_locked(uint8_t addr, uint8_t fn, const uint8_t *cmd,
-                                uint8_t cmd_length, uint8_t *frame, uint8_t length)
+static ttl_rx_result_t ttl_exchange_locked(uint8_t addr, uint8_t fn, const uint8_t *cmd,
+                                          uint8_t cmd_length, uint8_t *frame, uint8_t length)
 {
     if (addr == 0U || !cmd || !cmd_length || !frame || length < 4U || length > TTL_MAX_REPLY)
-        return false;
+        return TTL_RX_NONE;
 
     uint16_t cursor = 0U, received = 0U;
     uint32_t marked_at = 0U;
@@ -286,19 +286,19 @@ finished:
     if (result != TTL_RX_OK) ttl_rx_restart_requested = 1U;
     ttl_next_tx_ms = HAL_GetTick() + (result == TTL_RX_OK ?
         (cmd_length > 3U && fn != 0x43U ? TTL_MOTION_GAP_MS : TTL_QUERY_GAP_MS) : TTL_TIMEOUT_GAP_MS);
-    return result == TTL_RX_OK;
+    return result;
 }
 
-static bool ttl_exchange(uint8_t addr, uint8_t fn, const uint8_t *cmd,
-                         uint8_t cmd_length, uint8_t *frame, uint8_t length)
+static ttl_rx_result_t ttl_exchange(uint8_t addr, uint8_t fn, const uint8_t *cmd,
+                                   uint8_t cmd_length, uint8_t *frame, uint8_t length)
 {
     if (!MotorUart_Lock(&huart3))
     {
         ++ttl_rx_diag[0];
-        return false;
+        return TTL_RX_NONE;
     }
     /* Action commands must not be repeated on a lost acknowledgement. */
-    const bool received = ttl_exchange_locked(addr, fn, cmd, cmd_length, frame, length);
+    const ttl_rx_result_t received = ttl_exchange_locked(addr, fn, cmd, cmd_length, frame, length);
     MotorUart_Unlock(&huart3);
     return received;
 }
@@ -324,11 +324,11 @@ bool TTL_EmmV5_Query(uint8_t addr, uint8_t fn, uint8_t *frame, uint8_t length)
         ++ttl_rx_diag[0];
         return false;
     }
-    bool ok = ttl_exchange_locked(addr, fn, query, sizeof(query), frame, length);
+    bool ok = ttl_exchange_locked(addr, fn, query, sizeof(query), frame, length) == TTL_RX_OK;
     if (!ok)
     {
         ++ttl_query_retries;
-        ok = ttl_exchange_locked(addr, fn, query, sizeof(query), frame, length);
+        ok = ttl_exchange_locked(addr, fn, query, sizeof(query), frame, length) == TTL_RX_OK;
     }
     if (!ok) ++ttl_query_timeouts;
     MotorUart_Unlock(&huart3);
@@ -378,7 +378,7 @@ static int32_t ttl_read_direct_position(uint8_t addr, uint8_t attempts)
             ++ttl_transfer_retries[addr];
             ++ttl_query_retries;
         }
-        if (ttl_exchange_locked(addr, 0x36U, query, sizeof(query), frame, sizeof(frame)))
+        if (ttl_exchange_locked(addr, 0x36U, query, sizeof(query), frame, sizeof(frame)) == TTL_RX_OK)
         {
             const int32_t pos = ttl_signed_position(frame + 2U);
             if (pos != -999999) return pos;
@@ -391,7 +391,7 @@ static int32_t ttl_read_status_position(uint8_t addr)
 {
     uint8_t frame[31];
     const uint8_t query[] = {addr, 0x43U, 0x7AU, 0x6BU};
-    if (!ttl_exchange_locked(addr, 0x43U, query, sizeof(query), frame, sizeof(frame)))
+    if (ttl_exchange_locked(addr, 0x43U, query, sizeof(query), frame, sizeof(frame)) != TTL_RX_OK)
         return -999999;
     return ttl_status_position(addr, frame);
 }
@@ -648,7 +648,7 @@ bool TTL_Emm_V5_Stage_Absolute(uint8_t addr, uint8_t dir, uint16_t vel, uint8_t 
         1U, 1U, 0x6B
     };
     uint8_t reply[4];
-    return ttl_exchange(addr, 0xFDU, cmd, sizeof(cmd), reply, sizeof(reply)) &&
+    return ttl_exchange(addr, 0xFDU, cmd, sizeof(cmd), reply, sizeof(reply)) == TTL_RX_OK &&
            reply[2] == 0x02U;
 }
 
@@ -702,7 +702,7 @@ bool TTL_Emm_V5_Origin_Trigger(uint8_t addr, uint8_t o_mode, bool sync)
 //------------------------------------------------------------------------------------------------------------------
 bool TTL_Emm_V5_Origin_Trigger_Return(uint8_t addr, uint8_t o_mode, bool sync)
 {
-  return TTL_Emm_V5_Origin_Trigger_Status(addr, o_mode, sync) == 0x02;
+  return TTL_Emm_V5_Origin_Acknowledged(TTL_Emm_V5_Origin_Trigger_Status(addr, o_mode, sync));
 }
 
 int16_t TTL_Emm_V5_Origin_Trigger_Status(uint8_t addr, uint8_t o_mode, bool sync)
@@ -711,10 +711,11 @@ int16_t TTL_Emm_V5_Origin_Trigger_Status(uint8_t addr, uint8_t o_mode, bool sync
   uint8_t reply[4];
   if (o_mode > 3U)
   {
-    return -2;
+    return TTL_HOME_BAD_MODE;
   }
-  uint8_t received = ttl_exchange(addr, 0x9A, cmd, sizeof(cmd), reply, sizeof(reply));
-  return received ? (int16_t)reply[2] : -1;
+  const ttl_rx_result_t result = ttl_exchange(addr, 0x9A, cmd, sizeof(cmd), reply, sizeof(reply));
+  if (result == TTL_RX_OK) return reply[2];
+  return result == TTL_RX_NO_REPLY ? TTL_HOME_NO_REPLY : TTL_HOME_IO_ERROR;
 }
 
 /**
@@ -750,7 +751,7 @@ int16_t TTL_Emm_V5_Velocity_Status(uint8_t addr, uint8_t dir, uint16_t vel, uint
 {
     uint8_t cmd[8] = {addr, 0xF6, dir, (uint8_t)(vel >> 8), (uint8_t)vel, acc, 0, 0x6B};
     uint8_t reply[4];
-    return ttl_exchange(addr, 0xF6U, cmd, sizeof(cmd), reply, sizeof(reply)) ? reply[2] : -1;
+    return ttl_exchange(addr, 0xF6U, cmd, sizeof(cmd), reply, sizeof(reply)) == TTL_RX_OK ? reply[2] : -1;
 }
 
 uint8_t TTL_Emm_V5_Vel_Control(uint8_t addr, uint8_t dir, uint16_t vel, uint8_t acc, bool sync)

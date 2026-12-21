@@ -833,6 +833,7 @@ SCAN_TYPE = 0x0B          # MaixCAM -> STM32 低速扫描移动指令
 
 # 扫描方向：车体平移，不改变航向。
 # 扫码未命中时只沿实车前进方向分段移动。
+QR_SEARCH_AFTER_S = 0.500   # 从扫码循环开始计时，包括对中。到时未读到码则补光并前移。
 QR_SEARCH_FORWARD_VX = -30  # 实车扫码前进方向
 QR_SEARCH_MAX_STEPS = 3
 SCAN_STEP_T = 20         # 每步移动时长（0.1s单位）= 2秒
@@ -1010,7 +1011,7 @@ def uart_send_raw(color, flags, dx, dy, du=0, dv=0, motion=False):
         return False
 
 
-# ---- Stage 4 v1.0.35: built-in USB 640x480 calibration and ring solver ----
+# ---- Stages 4 and 5: built-in USB 640x480 calibration and ring solver ----
 _s4p_K = np.array([[485.5730513859176, 0.0, 370.96275707056014], [0.0, 485.45678856117286, 226.40248895481332], [0.0, 0.0, 1.0]], dtype=np.float64)
 _s4p_DIST = np.array([0.08895680997001944, -0.14446077814515332, 0.0, 0.0, 0.0], dtype=np.float64)
 _s4p_SIZE = (640, 480)
@@ -1109,7 +1110,7 @@ def _s4p_extract(gray, box):
     return pts[keep]
 
 
-def _s4p_pose(pixels, model=None):
+def _s4p_pose(pixels, model=None, side_only=False):
     # Undistorted normalized image cone Q. Its circular section has two
     # possible normals. The camera looks down at a nearly horizontal table.
     rays = cv2.undistortPoints(pixels.astype('d').reshape(-1,1,2), _s4p_K, _s4p_DIST).reshape(-1,2)
@@ -1144,6 +1145,11 @@ def _s4p_pose(pixels, model=None):
     basis = np.column_stack((ex,ey,n))
     rays = np.column_stack((rays,np.ones(len(rays))))
     uv = ((rays*(height/(rays@n))[:,None]-t)@basis)[:,:2]
+    if side_only:
+        radial = np.sqrt(np.sum(uv*uv,axis=1))-_s4p_RADIUS
+        if not (145.<t[2]<650. and float(radial@radial)/len(radial)<0.95**2):
+            return None
+        return t,n
     obj = np.zeros_like(rays)
     obj[:,:2] = uv*(_s4p_RADIUS/np.linalg.norm(uv,axis=1))[:,None]
     rv = cv2.Rodrigues(basis)[0]
@@ -1376,7 +1382,8 @@ class _S4Arc:
         box = dict(self.box, x=x0,y=y0,w=x1-x0,h=y1-y0,cx=ix,cy=iy,
                    observed_edges=(x0,y0,x1,y1))
         if self.obj is None:
-            return None,box   # Pixel-only side ring or IDLE preview.
+            box["_edge"] = pts  # fresh pixels for this frame only
+            return None,box
         # A circle's in-plane rotation is free. The re-detected ellipse gives
         # subpixel tangential correspondence along each measured normal.
         sx,sy = cx-self.base_x,cy-self.base_y
@@ -1411,12 +1418,71 @@ class _S4Arc:
         return (xy,rms,t[2]),box
 
 
+class _S4R2BoxKalman:
+    """二号位框的匀速卡尔曼滤波。XY 共用 2×2 协方差，半径独立按随机游走更新。"""
+    MAX_GAP_S = .35
+    PIXEL_VAR = 1.5**2
+    ACCEL_VAR = 320.**2
+
+    def __init__(self):
+        self.last = None
+        self.hits = 0
+
+    def update(self, box, now):
+        if self.last is not None and not 0. <= now - self.last <= self.MAX_GAP_S:
+            self.last = None
+            self.hits = 0
+        if box is not None:
+            x, y, r = box["cx"], box["cy"], .5 * max(box["w"], box["h"])
+            if self.last is None:
+                self.x, self.y, self.r = float(x), float(y), r
+                self.vx = self.vy = self.p01 = 0.
+                self.p00, self.p11, self.pr = self.PIXEL_VAR, 160.**2, 1.
+                self.last, self.hits = now, 1
+                return (self.x, self.y, self.r), True
+        if self.last is None:
+            return None, False
+
+        # 从上一次实测时刻直接外推。漏检不能推进历史时间戳或缩小协方差。
+        dt = now - self.last
+        dt2 = dt*dt
+        px, py = self.x + dt*self.vx, self.y + dt*self.vy
+        q = self.ACCEL_VAR
+        a = self.p00 + 2*dt*self.p01 + dt2*self.p11 + .25*dt2*dt2*q
+        b = self.p01 + dt*self.p11 + .5*dt*dt2*q
+        c = self.p11 + dt2*q
+        s = a + self.PIXEL_VAR
+        gate = min(.70*self.r, max(12., 4.*math.sqrt(s)))
+        if (box is None or math.hypot(x-px, y-py) > gate or
+                not .76*self.r <= r <= 1.24*self.r):
+            if self.hits < 3:
+                return None, False
+            # 短时只预测搜索框，限制外推距离，避免跳到相邻圆环。
+            lead = min(dt, .15, .6*self.r/max(1., math.hypot(self.vx, self.vy)))
+            return (self.x+lead*self.vx, self.y+lead*self.vy, self.r), False
+
+        kp, kv = a/s, b/s
+        self.x, self.y = px+kp*(x-px), py+kp*(y-py)
+        self.vx += kv*(x-px)
+        self.vy += kv*(y-py)
+        self.p00, self.p01, self.p11 = (1.-kp)*a, (1.-kp)*b, max(0., c-kv*b)
+        pr = self.pr + 3.*dt
+        kr = pr/(pr+1.)
+        self.r += kr*(r-self.r)
+        self.pr = (1.-kr)*pr
+        self.last = now
+        self.hits += 1
+        return (self.x, self.y, self.r), True
+
+
 class S4Tracker:
     """Keep assigned image slots across requests. Only R2 yields a control value."""
     def __init__(self):
         self.clear()
 
     def clear(self):
+        self.r2_filter = _S4R2BoxKalman()
+        self.r2_prediction = None
         self.arcs = {}
         self.pos = {}        # Search regions (cx,cy,r), never a saved PnP value.
         self.line = None
@@ -1428,16 +1494,51 @@ class S4Tracker:
         if new<0 or old==-1:
             self.clear()
         self.entering = old==0 and new>0
+        self.r2_filter = _S4R2BoxKalman()
+        self.r2_prediction = None
         # Each new token forces a fresh full measurement. IDLE stops solving
         # immediately, while independent 2-D preview boxes may still be shown.
         self.arcs = {}
         self.until = 0.
 
+    def _update_boxes(self, boxes, values, now, active):
+        self.r2_prediction = None
+        if not active:
+            self._advance(boxes, now)
+            return
+        box = boxes.get(2) if 2 in values else None
+        estimate, accepted = self.r2_filter.update(box, now)
+        # 先处理真实圆环。可疑框不更新跟踪模板，保留其原始 PnP 交主控复核，
+        # 避免将矛盾观测当成普通遮挡。预测框永远不生成实测包。
+        if box is not None and not accepted:
+            self.arcs.pop(2, None)
+            self.until = 0.
+            self.line = None
+            self._advance({k:b for k,b in boxes.items() if k != 2}, now)
+        else:
+            self._advance(boxes, now)
+        if estimate is None:
+            return
+        x, y, r = estimate
+        if not accepted:
+            # 有侧环时优先用当前侧环运动修正搜索区域，空帧才用匀速预测。
+            if (1 in boxes or 3 in boxes) and 2 in self.pos:
+                x, y, r = self.pos[2]
+            if 0 <= x < 640 and 0 <= y < 480:
+                self.pos[2] = (x, y, r)
+                self.r2_prediction = (round(x), round(y), round(r))
+            return
+        self.pos[2] = estimate
+        x0, y0 = max(0,round(x-r)), max(0,round(y-r))
+        x1, y1 = min(639,round(x+r)), min(479,round(y+r))
+        # 保留原始轮廓和 PnP。滤波框用于显示、下一帧配对和丢失后的局部搜索。
+        box.update(cx=round(x), cy=round(y), x=x0, y=y0, w=x1-x0, h=y1-y0)
+
     def _advance(self, boxes, now):
         if not boxes:
             return
-        # Estimate only a translation of the search windows. No estimate is
-        # transmitted or drawn. A missing ring needs fresh edges to reappear.
+        # Side-ring translation transports the search window only.
+        # A missing ring needs fresh edges before reporting a PnP measurement.
         same = [k for k in boxes if k in self.pos]
         if same:
             dx = sum(boxes[k]["cx"]-self.pos[k][0] for k in same)/len(same)
@@ -1585,8 +1686,8 @@ class S4Tracker:
             dark = _s4_dark(gray)
             for k,h in found.items():
                 self._start(k,h,dark,active,boxes,values)
-            self._advance(boxes,now)
-            detections.extend(boxes[k] for k in sorted(boxes))
+        self._update_boxes(boxes, values, now, active)
+        detections.extend(boxes[k] for k in sorted(boxes))
         # Only a current detector observation can be marked ROI. It never
         # enables a UART slot when the edge / pose checks fail.
         for d in rings:
@@ -1638,9 +1739,9 @@ class S4Tracker:
                         self._start(k,h,dark,active,boxes,values)
             if retry_all:
                 self.retry = now+.14
-        self._advance(boxes,now)
         self.line = _s4p_line([(np.array([b["cx"],b["cy"]]),.5*max(b["w"],b["h"]))
                                for b in boxes.values()])
+        self._update_boxes(boxes, values, now, active)
         self.frames += 1
         return values,[boxes[k] for k in sorted(boxes)]
 
@@ -1656,6 +1757,7 @@ def stage4_measure(frame, detections, tracker, captured, active):
         print("[S4] R2 rejected",exc)
         tracker.until = 0.
         tracker.line = None
+        tracker.r2_prediction = None
         observed = {}
     if active and captured >= _s4_print_at:
         _s4_print_at = captured+1.
@@ -1666,9 +1768,81 @@ def stage4_measure(frame, detections, tracker, captured, active):
     return observed
 
 
-def stage4_reply(observed, token, seq, captured, line=None):
+def _arm_side_xy(edge):
+    # Side rings use the analytic circular section of the undistorted cone.
+    # The existing R2 is the only iterative fit. Reject unsupported arcs.
+    if edge is None or len(edge) < 35:
+        return None
+    ret = _s4p_pose(edge, side_only=True)
+    if ret is None:
+        return None
+    t,n = ret
+    v = t - _S4_REF*((n@t)/(n@_S4_REF))
+    xy = np.array([v[0],v[1]*n[2]-v[2]*n[1]]) / math.hypot(n[1],n[2])
+    return xy,t[2]
+
+
+def _arm_relative(boxes, mid):
+    """Current sample only. Values are in camera-plane mm, +right, +down."""
+    if not mid or not boxes or math.hypot(*mid[0]) > 7.:
+        return None
+    sides = {b["label"]:b for b in boxes if b.get("s4_ring")}
+    if not all(label in sides for label in RING_LABELS):
+        return None
+    try:
+        ends = [_arm_side_xy(sides[label].get("_edge")) for label in ("circle1","circle3")]
+        if any(h is None or abs(h[1]-mid[2])>35. for h in ends):
+            return None
+        a,b = [h[0]-mid[0] for h in ends]
+        if not (-159. <= a[0] <= -141. and 141. <= b[0] <= 159.
+                and max(abs(a[1]),abs(b[1])) <= 13. and math.hypot(*(a+b)) <= 5.):
+            return None
+        return (a[0],a[1],b[0],b[1])
+    except _S4_BAD_FIT:
+        return None
+
+
+def _arm_storage(frame, detections):
+    # Mode 3 keeps its original heading and pixel alignment. Use the current
+    # image inside its three search boxes, never a filtered center as a pose.
+    if frame is None or frame.shape[:2]!=(480,640):
+        return None
+    tips = [d for d in detections if d["label"] in RING_LABELS]
+    if len(tips)!=3:
+        return None
+    tips.sort(key=lambda d:d["cx"])
+    if abs(tips[1]["cx"]-RAW_REF_X_640)>14 or abs(tips[1]["cy"]-RAW_REF_Y_640)>14:
+        return None
+    try:
+        gray = cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+        hits = [_s4p_ring(gray,d) for d in tips]
+        if not all(hits) or not all(_s4p_adjacent(a,b) for a,b in zip(hits,hits[1:])):
+            return None
+        boxes = [_s4p_box(i+1,h) for i,h in enumerate(hits)]
+        mid = _s4p_r2(boxes[1])
+        rel = _arm_relative(boxes,mid)
+        if rel is not None:
+            return tuple(mid[0])+rel
+    except _S4_BAD_FIT:
+        pass
+    return None
+
+
+def _arm_pack(values):
+    data = []
+    for a in values:
+        q = int(round(float(a)*10))
+        data.extend(((q>>8)&255,q&255))
+    return data
+
+
+def stage4_reply(observed, token, seq, captured, line=None, boxes=None):
+    rel = _arm_relative(boxes,observed.get(2))
     elapsed = round((pytime.monotonic() - captured) * 1000)
     payload = _s4p_packet(observed, token, seq, elapsed, line)
+    if rel is not None:
+        body = [0x18]+list(payload[2:-2])+_arm_pack(rel)
+        payload = bytes([FRAME_HEAD]+body+[sum(body)&255,FRAME_TAIL])
     if _uart is not None:
         try:
             _uart.write(payload)
@@ -1688,7 +1862,7 @@ def _s4_draw_line(show, line):
                 cv2.FONT_HERSHEY_SIMPLEX,.65,color,2)
 
 
-def uart_send_ring(detections, width, height, ring):
+def uart_send_ring(detections, width, height, ring, frame=None, captured=None, seq=0):
     target = max((item for item in detections if item["label"] == RING_LABELS[ring - 1]),
                  key=lambda item: item["score"], default=None)
     dx = dy = 0
@@ -1741,6 +1915,12 @@ def uart_send_ring(detections, width, height, ring):
     body = [CMD_MODE_RING, flags, ring if found else 0,
             (dx >> 8) & 0xFF, dx & 0xFF,
             (dy >> 8) & 0xFF, dy & 0xFF, (angle >> 8) & 0xFF, angle & 0xFF]
+    if ring==2 and found and captured is not None and abs(dx)<=6 and abs(dy)<=6:
+        sample = _arm_storage(frame,detections)
+        if sample is not None:
+            age = round((pytime.monotonic()-captured)*1000)
+            if 0 <= age < 230:
+                body = [0x19]+body[1:]+[seq&255,age]+_arm_pack(sample)
     if _uart is not None:
         try:
             _uart.write(bytes([FRAME_HEAD] + body + [sum(body) & 0xFF, FRAME_TAIL]))
@@ -2263,7 +2443,7 @@ def _qr_multi_exposure_detect(cam):
     return None, None, None
 
 
-def qr_center_align(cam_qr, disp, stream, timeout_s=12.0, on_result=None):
+def qr_center_align(cam_qr, disp, stream, deadline):
     """
     扫码前的视觉对中 + 同步扫码：把二维码移动到画面正中央。
 
@@ -2273,7 +2453,7 @@ def qr_center_align(cam_qr, disp, stream, timeout_s=12.0, on_result=None):
     直接就能拿到任务码。
 
     做法（闭环）：
-      1. 每帧找码并尝试解码；解出有效任务码 → 立刻停、回起点、返回
+      1. 每帧找码并尝试解码；解出有效任务码 → 直接回传给主控
       2. 否则算码中心与画面中心的像素偏差 (dx, dy)
       3. 偏差 > CENTER_TOL_PX 时，按比例换算成低速平移指令发给 STM32
          小步逼近（CENTER_STEP_T = 0.3s一次），避免冲过头
@@ -2292,17 +2472,17 @@ def qr_center_align(cam_qr, disp, stream, timeout_s=12.0, on_result=None):
         return None, False
 
     print("      [对中] 检查二维码是否在画面中央（对中同时解码）...")
-    t0 = pytime.monotonic()
     cand = None
     cand_cnt = 0
 
     for _ in range(CENTER_MAX_ITERS):
         uart_camera_ready_tick()
-        if pytime.monotonic() - t0 > timeout_s:
-            print("      [对中] 超时，转普通扫描")
+        if pytime.monotonic() >= deadline:
+            print("      [对中] 进入前移搜索")
             return None, False
 
-        img = cam_qr.read()
+        budget = max(1, min(40, int((deadline - pytime.monotonic()) * 1000)))
+        img = cam_qr.read(block=True, block_ms=budget)
         if img is None:
             pytime.sleep(0.01)
             continue
@@ -2322,9 +2502,8 @@ def qr_center_align(cam_qr, disp, stream, timeout_s=12.0, on_result=None):
             if cand_cnt >= 2:
                 print("      [对中] 对中过程已读到任务码: %s"
                       % "".join(map(str, digits)))
-                uart_scan_stop()
-                # 对中已经移动过的话，这里由调用方统一回起点
                 return digits, True
+            continue  # 已有一帧有效码，优先读取下一帧确认。
         else:
             cand_cnt = 0
 
@@ -2399,29 +2578,19 @@ def qr_center_align(cam_qr, disp, stream, timeout_s=12.0, on_result=None):
 
         print("      [对中] 偏差 x=%+d y=%+d px → vx=%+.0f vy=%+.0f mm/s"
               % (err_x, err_y, vx, vy))
+        if deadline - pytime.monotonic() < CENTER_STEP_T * 0.1:
+            return None, False
         uart_send_scan(int(vx), int(vy), CENTER_STEP_T)
-
-        pytime.sleep(CENTER_STEP_T * 0.1 + CENTER_SETTLE_S)
+        pytime.sleep(min(CENTER_STEP_T * 0.1 + CENTER_SETTLE_S, max(0.0, deadline - pytime.monotonic())))
 
     print("      [对中] 达到迭代上限，转普通扫描")
     uart_scan_stop()
     return None, False
 
 
-def qr_scan_loop(cam_qr, disp, stream, on_result=None, timeout_s=60,
-                 enable_move=True, still_s=4.0):
-    """
-    扫码循环（视觉对中 → 静止扫描 → 前后左右走镜扫描 → 多曝光兜底）：
-
-    策略：
-      0. 先做视觉对中：码不在画面中央就先小步挪过去；
-         对中过程同步解码，码本来清晰时可直接拿到任务码
-      1. 对中完成后每帧分级识别（原图 → 灰度 → 二值化）
-      2. 连续失败 → 触发多曝光兜底（短/中/长曝光各拍一帧）
-      3. 静止扫 still_s 秒仍失败 → 前后左右平移往复，全程持续扫码
-         （方向顺序：前进→后退→左移→右移，四个方向都覆盖）
-      4. 扫到码 → 立即停止 + 复位回起点 + 投屏任务码
-    """
+def qr_scan_loop(cam_qr, disp, stream, on_result=None, timeout_s=QR_SCAN_TIMEOUT_S,
+                 enable_move=True, still_s=QR_SEARCH_AFTER_S):
+    """对中与静止识别共用初始时间。未确认任务码则补光前移，继续扫码至成功或总超时。"""
     print("      扫码模式（开镜扫描）：对准二维码 ...（最多 %d 秒）"
           % timeout_s)
     t0 = pytime.monotonic()
@@ -2431,10 +2600,32 @@ def qr_scan_loop(cam_qr, disp, stream, on_result=None, timeout_s=60,
     last_show = 0.0
     last_light = 0.0
     scan_step = 0          # 当前扫描步序号
-    still_start = pytime.monotonic()   # 本轮静止扫描起点
-    scan_phase = 0         # 0=先静止扫 still_s 秒；1=前后左右往复
+    search_at = t0 + still_s
+    scan_phase = 0
     move_end = 0.0         # 当前这段移动的结束时刻
     last_multi = 0.0       # 上次多曝光尝试时刻（限速）
+
+    def search_tick(now, candidate):
+        nonlocal scan_phase, last_light, scan_step, move_end
+        if now < search_at or now - t0 >= timeout_s:
+            return
+        if not scan_phase:
+            scan_phase = 1
+            last_light = now
+            print("      [扫描] %dms 未确认任务码，开启补光" % round(1000 * still_s))
+        if _light is not None and _light["duty"] < LIGHT_DUTY_MIN:
+            try:
+                _light["pwm"].duty(LIGHT_DUTY_MIN)
+                _light["duty"] = LIGHT_DUTY_MIN
+            except Exception:
+                pass
+        if (enable_move and now >= move_end and scan_step < QR_SEARCH_MAX_STEPS
+                and (scan_step == 0 or not candidate)):
+            uart_send_scan(QR_SEARCH_FORWARD_VX, 0, SCAN_STEP_T)
+            scan_step += 1
+            move_end = now + SCAN_STEP_T * 0.1
+            print("      [扫描] 前进 %dmm/s×%dms（移动中持续扫码）"
+                  % (abs(QR_SEARCH_FORWARD_VX), SCAN_STEP_T * 100))
 
     # ===== 步骤0：视觉对中 =====
     # 车可能没精确到点，码偏在画面一侧。先小步把码挪到中央，
@@ -2442,19 +2633,16 @@ def qr_scan_loop(cam_qr, disp, stream, on_result=None, timeout_s=60,
     # 若码本来清晰可见，这里就能直接拿到任务码。
     if enable_move and ENABLE_CENTER_ALIGN:
         early_digits, _aligned = qr_center_align(
-            cam_qr, disp, stream, timeout_s=12.0)
+            cam_qr, disp, stream, search_at)
         if early_digits:
-            # 对中过程中已读到任务码：直接结束，回起点在下面统一处理
+            # 第一帧回传就允许主控接管导航，后续重复帧仅保障串口可靠性。
             print("      对中阶段即扫码成功: %s"
                   % "".join(map(str, early_digits)))
-            uart_scan_stop()
             for _ in range(5):
                 if on_result is not None:
                     on_result(early_digits)
                 pytime.sleep(0.06)
             return early_digits
-
-    still_start = pytime.monotonic()   # 重新计时：对中耗时不计入静止扫描
 
     while not app.need_exit():
         uart_camera_ready_tick()
@@ -2465,7 +2653,15 @@ def qr_scan_loop(cam_qr, disp, stream, on_result=None, timeout_s=60,
             uart_scan_stop()
             return None
 
-        img = cam_qr.read()
+        # 对中与静止识别共用计时。没有新帧时也处理首次补光前移。
+        now = pytime.monotonic()
+        if not scan_phase:
+            search_tick(now, False)
+        if not scan_phase:
+            budget = max(1, min(40, int((search_at - now) * 1000)))
+            img = cam_qr.read(block=True, block_ms=budget)
+        else:
+            img = cam_qr.read()
         if img is None:
             pytime.sleep(0.01)
             continue
@@ -2473,7 +2669,7 @@ def qr_scan_loop(cam_qr, disp, stream, on_result=None, timeout_s=60,
         now = pytime.monotonic()
 
         # 自动补光
-        if AUTO_LIGHT and (now - last_light) >= 0.3:
+        if scan_phase and AUTO_LIGHT and (now - last_light) >= 0.3:
             last_light = now
             light_adjust(img)
 
@@ -2482,7 +2678,7 @@ def qr_scan_loop(cam_qr, disp, stream, on_result=None, timeout_s=60,
         payload, qr = _qr_try_detect(img, level=level)
 
         # 多曝光兜底：连续失败 20 帧（约1秒）触发一次，换不同曝光再试
-        if not payload and MULTI_EXPOSURE_ENABLE and fail_streak >= 20 \
+        if scan_phase and not payload and MULTI_EXPOSURE_ENABLE and fail_streak >= 20 \
                 and (now - last_multi) >= 1.5:
             last_multi = now
             mp, mq, mimg = _qr_multi_exposure_detect(cam_qr)
@@ -2510,10 +2706,7 @@ def qr_scan_loop(cam_qr, disp, stream, on_result=None, timeout_s=60,
                                       image.COLOR_GREEN, 3)
                     except Exception:
                         pass
-                # 扫到码：先停小车，再投任务码。
-                # 不再发"复位回起点"指令：按新流程，扫到码后车直接去下一个任务点，
-                # 回原工作点等待反而会耽误时间。
-                uart_scan_stop()
+                # 直接交给下一段导航，不发送停止或回原点指令。
                 for _ in range(5):
                     if on_result is not None:
                         on_result(digits)
@@ -2522,31 +2715,7 @@ def qr_scan_loop(cam_qr, disp, stream, on_result=None, timeout_s=60,
         else:
             fail_streak += 1
             cand_cnt = 0
-            if _light is not None and _light["duty"] < LIGHT_DUTY_MIN:
-                try:
-                    _light["pwm"].duty(LIGHT_DUTY_MIN)
-                    _light["duty"] = LIGHT_DUTY_MIN
-                except Exception:
-                    pass
-
-        # 静止扫码失败后分段向前移，保持航向并持续扫码。
-        if enable_move:
-            if scan_phase == 0:
-                if (now - still_start) >= still_s:
-                    scan_phase = 1
-                    move_end = now          # 立即开始第一段移动
-                    print("      [扫描] 静止扫描无果，开始前移")
-            else:
-                # 上一段移动已结束 → 立即发下一段（不停顿）
-                if now >= move_end and not digits and scan_step < QR_SEARCH_MAX_STEPS:
-                    vx, vy, duration = QR_SEARCH_FORWARD_VX, 0, SCAN_STEP_T
-                    uart_send_scan(vx, vy, duration)
-                    seg = duration * 0.1
-                    print("      [扫描] %s %dmm/s×%dms（移动中持续扫码）"
-                          % ("前进", abs(vx), duration * 100))
-                    scan_step += 1
-                    # 本段移动时长结束后立即进入下一段
-                    move_end = now + seg
+        search_tick(pytime.monotonic(), bool(digits))
 
         # 显示与图传
         if now - last_show >= 0.1:
@@ -2728,7 +2897,7 @@ class S4Video:
 
 
 def main():
-    print("[S4] v1.0.35 PnP built-in 640x480 | visual heading before R2 | fixed arm")
+    print("[S4/S5] v1.0.39 PnP built-in 640x480 | joint pose + R2 Kalman | arm XY")
     cap = None
     stream = None
     s4_video = None
@@ -2829,7 +2998,7 @@ def main():
         ring_nearest = False
         material_nearest = False
         stage3_mode = 0
-        pnp_token = pnp_seq = 0
+        pnp_token = pnp_seq = storage_seq = 0
         s4_tracker = S4Tracker()
         s4_video = S4Video(stream)
         s4_session = None
@@ -2980,7 +3149,7 @@ def main():
                 selected = None
                 if pnp_token:
                     pnp_seq = (pnp_seq + 1) & 255
-                    stage4_reply(observed, pnp_token, pnp_seq, captured, s4_tracker.line)
+                    stage4_reply(observed, pnp_token, pnp_seq, captured, s4_tracker.line, detections)
             else:
                 # Detect on entry, after loss and periodically to check identity.
                 tracked_label = None if ring_nearest or material_nearest else (
@@ -3009,7 +3178,7 @@ def main():
                 if pnp_token:
                     pnp_seq = (pnp_seq + 1) & 255
                     observed = stage4_measure(frame,detections,s4_tracker,captured,True)
-                    stage4_reply(observed,pnp_token,pnp_seq,captured,s4_tracker.line)
+                    stage4_reply(observed,pnp_token,pnp_seq,captured,s4_tracker.line,detections)
                     selected = None
                 elif stage3_mode:
                     selected, objects = stage3_send(_raw_watch, detections, frame, captured, stage3_mode)
@@ -3017,7 +3186,9 @@ def main():
                     if ring_nearest:
                         selected = uart_send_ring_nearest(detections, frame_width, frame_height)
                     else:
-                        selected = uart_send_ring(detections, frame_width, frame_height, ring_watch)
+                        storage_seq = (storage_seq+1)&255
+                        selected = uart_send_ring(detections, frame_width, frame_height, ring_watch,
+                                                  frame,captured,storage_seq)
                 elif material_nearest:
                     selected = raw_send_nearest(detections, frame_width, frame_height)
                 else:
@@ -3041,6 +3212,12 @@ def main():
                 draw_detection(show, selected, selected=True)
             if s4_frame:
                 _s4_draw_line(show, s4_tracker.line)
+                if pnp_token and s4_tracker.r2_prediction is not None:
+                    cx, cy, r = s4_tracker.r2_prediction
+                    amber = (0, 180, 255)
+                    cv2.rectangle(show, (cx-r,cy-r), (cx+r,cy+r), amber, 1)
+                    cv2.putText(show, "R2 PRED", (max(0,cx-r),max(16,cy-r-4)),
+                                cv2.FONT_HERSHEY_SIMPLEX, .5, amber, 1)
 
             # 本地屏幕显示带识别框的画面（容错）
             if disp is not None:

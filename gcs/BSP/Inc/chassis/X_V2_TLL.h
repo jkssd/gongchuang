@@ -46,6 +46,14 @@ void TTL_Emm_V5_MMCL_Pos_Control(uint8_t addr, uint8_t dir, uint16_t vel, uint8_
 bool TTL_Emm_V5_Origin_Trigger(uint8_t addr, uint8_t o_mode, bool sync);
 // 确认回复版：返回是否收到驱动器接受回复；不等待回零完成。
 bool TTL_Emm_V5_Origin_Trigger_Return(uint8_t addr, uint8_t o_mode, bool sync);
+/* 0x9A: 指令接受、已在零点/限位、回零完成。负值为本机诊断，不是驱动器回复。 */
+static inline bool TTL_Emm_V5_Origin_Acknowledged(int16_t ack)
+{
+    return ack == 0x02 || ack == 0x12 || ack == 0x9F;
+}
+#define TTL_HOME_NO_REPLY     (-1)  /* 发送完成，但接收窗口内无字节 */
+#define TTL_HOME_BAD_MODE     (-2)
+#define TTL_HOME_IO_ERROR     (-3)  /* 未发出、串口错误或无有效帧 */
 int16_t TTL_Emm_V5_Origin_Trigger_Status(uint8_t addr, uint8_t o_mode, bool sync);
 
 void TTL_Emm_V5_Stop_Now(uint8_t addr, bool sync);

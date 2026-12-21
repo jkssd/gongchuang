@@ -14,12 +14,17 @@
 #define CLAW_TX_ONLY    1U      /* USART6 仅发送动作，夹爪按时序继续。 */
 
 /* 夹爪原始位置 0~1000。复位、预张、放料和各阶段合爪共用。 */
-#define CLAW_OPEN_POS   570U
-#define CLAW_CLOSE_POS  700U
+#define CLAW_OPEN_POS   400U
+#define CLAW_CLOSE_POS  510U
+#define CLAW_S4_R2_POS      80U  /* 四、五阶段姿态和二号位联合校准，原始位置 0~1000 */
+#define CLAW_S4_R2_MOVE_MS  100U  /* 沿用正常张爪的动作时长 */
 #define CLAW_MOVE_MS    500     /* 开合动作时间ms：太小撞、太慢拖沓 */
 
 /* 上电调一次：给爪子舵机上力矩，在物理原位锁住（内部只执行一次，不发动作不跳位） */
 void claw_bus_init(void);
+
+/* 上电张爪成功后可用，返回上一次成功发出的夹爪位置指令，不查询舵机。 */
+uint16_t claw_bus_last_target(void);
 
 /* ms内匀速转到pos（0~1000）；只发不等 */
 uint8_t bus_servo_move(uint8_t id, uint16_t pos, uint16_t ms);

@@ -1,0 +1,10 @@
+..\Core\Src\freertos.c: In function 'vApplicationStackOverflowHook':
+..\Core\Src\freertos.c:106:48: warning: unused parameter 'xTask' [-Wunused-parameter]
+  106 | void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName)
+..\Core\Src\freertos.c:106:68: warning: unused parameter 'pcTaskName' [-Wunused-parameter]
+  106 | void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName)
+      |                                                       ~~~~~~~~~~~~~^~~~~~~~~~
+..\Core\Src\freertos.c: In function 'StartDefaultTask':
+..\Core\Src\freertos.c:182:29: warning: unused parameter 'argument' [-Wunused-parameter]
+  182 | void StartDefaultTask(void *argument)
+      |                       ~~~~~~^~~~~~~~

@@ -1,0 +1,10 @@
+PASS direct turn or straight from measured pose, no return to centre
+PASS all 300 zone pairs. Connected 299 blocked 1
+runmap_point (3, 7) stage 9 steps 29 body vs wall/field (diagnostic, mm) 22.85 4.85
+runmap_point_route (3, 7) stage 9 steps 29 body vs wall/field (diagnostic, mm) 22.87 4.95
+runmap_point (11, 17) stage 9 steps 19 body vs wall/field (diagnostic, mm) 29.72 4.85
+runmap_point (12, 3) stage 9 steps 30 body vs wall/field (diagnostic, mm) 29.7 4.85
+dynamic late stage 9 retrace [(960.7954247237517, 703.6974459212979, (960.79541015625, 960.0))]
+dynamic early stage 9 retrace []
+dynamic trapped stage 118 retrace [(960.7954247237517, 703.6974459212979, (960.79541015625, 960.0))]
+PASS point-mode controllers and live replanning, no physical motion

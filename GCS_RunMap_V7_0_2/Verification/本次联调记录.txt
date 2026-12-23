@@ -1,0 +1,89 @@
+V7.0.2 第一批 · 离线验证
+
+仅在电脑上运行，未下载、未接电机、未验收真实比赛。主控 Arm GNU 14.3.1，按 Keil 文件列表构建 69 源文件，原有诊断计数 55，非零警告构建。相机 ZIP 只替换 main.py。
+分项运行通过 build、accept702、stations_test、home_wire、home_timing、clawtests、checks、extra（27/27）、speed_trial、qrtests、test_plan、test_radar、v614、ring_screen、route_plot。旧的独立 motion_unit 和 claw_unit 缺少 Windows 原生 gcc，未执行成功。
+模拟回零丢 ACK 后检查位置和状态，忙、偏位、无反馈均不放行。相机提示与锁定后盲走复测通过。第四阶段首段模拟切换障碍 15、11 并返回运动失败，重规划后到达结束状态 9，规划共 6 次，扫码 1 次，抓 3 次，工位批处理 2 次。
+上位机 11、17 与 V7_ARM.csv 含起点 30 行逐项比对，检查地图翻转、清空、三格、全封锁、阶段、路点选择和 CSV。15 个候选格任选三格，455 组中 380 可达、75 无法完成整程，结果与独立连通检查一致。多格使用 ARM 映像的 Posts 内存，未增加实车录入接口。
+以下为构建与双格、模拟底盘记录。min island / field / post 分别表示禁区、场边和柱边最小距离，单位 mm，9999 表示无柱。航向为未归一化角度。模拟机构和视觉反馈不代表实车精度。
+Toolchain arm-none-eabi-gcc (Arm GNU Toolchain 14.3.Rel1 (Build arm-14.174)) 14.3.1 20250623
+Building 69 source files based on uvprojx
+extra diagnostics: 55
+runmap Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       90660 B       128 KB     69.17%
+
+             RAM:       41344 B       128 KB     31.54%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 90660 bytes thru 0x8016223
+runmap_route Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       71748 B       128 KB     54.74%
+
+             RAM:       40328 B       128 KB     30.77%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 71748 bytes thru 0x8011843
+radar_bench Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       44552 B       128 KB     33.99%
+
+             RAM:       36000 B       128 KB     27.47%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 44552 bytes thru 0x800ae07
+test2 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       64416 B       128 KB     49.15%
+
+             RAM:       33488 B       128 KB     25.55%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 64416 bytes thru 0x800fb9f
+test3 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       72768 B       128 KB     55.52%
+
+             RAM:       33592 B       128 KB     25.63%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 72768 bytes thru 0x8011c3f
+test4 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       74820 B       128 KB     57.08%
+
+             RAM:       34416 B       128 KB     26.26%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 74820 bytes thru 0x8012443
+test5 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       74820 B       128 KB     57.08%
+
+             RAM:       34416 B       128 KB     26.26%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 74820 bytes thru 0x8012443
+Disconnected 3 5
+ARM search across all 300 distinct zone pairs, including goal/permanent zones: Counter({'ok': 299, 'blocked': 1})
+PASS spin, projection, diagonal rejection, obstacle near zone boundary
+runmap (-1, -1) 15 W 29 stage 9 (29, 1035.7515557332924, 1042.3744685927531, 449.8888210698602)
+min island / field / post mm 21.38 4.85 9999
+runmap (11, 17) 15 W 29 stage 9 (29, 1033.9897119510256, 1042.4007900345566, 449.8888210698602)
+min island / field / post mm 30.07 4.83 176.32
+runmap (12, 7) 15 W 29 stage 9 (29, 1033.9897119510256, 1042.4007900345566, 449.8888210698602)
+min island / field / post mm 30.07 4.83 317.78
+runmap (13, 21) 15 W 33 stage 9 (33, 1035.914412001925, 1042.3759692194112, 809.8888217893782)
+min island / field / post mm 22.81 4.85 231.65
+runmap None 0 W 29 stage 9 (29, 1031.4922861434488, 1040.5728919132275, 449.88184270721024)
+min island / field / post mm 28.73 5.0 175.06
+runmap_route None 0 W 29 stage 9 (29, 1032.007640273241, 1040.566709480543, 449.8818550911863)
+min island / field / post mm 28.42 5.0 174.75
+runmap None 15 W 29 stage 9 (29, 1033.9897119510256, 1042.4007900345566, 449.8888210698602)
+min island / field / post mm 30.07 4.83 176.32
+runmap_route None 15 W 29 stage 9 (29, 1034.0083429185868, 1042.4348099236838, 449.8888507272844)
+min island / field / post mm 29.95 4.79 176.21
+runmap None 30 W 29 stage 9 (29, 1037.6548525938279, 1044.4170276632453, 449.90070771130667)
+min island / field / post mm 32.16 2.84 178.28
+runmap_route None 30 W 29 stage 9 (29, 1037.3081073037567, 1044.422932199443, 449.90067038351987)
+min island / field / post mm 31.86 2.83 178.01
+runmap None 15 W 29 stage 9 (29, 1033.9892734699085, 1042.4007979432506, 449.8888210698602)
+min island / field / post mm 30.07 4.83 176.32
+PASS planner, full batch and bounded navigation retry
+PASS camera packet/CRC and ring states
+home retry ['03f3ab01006b', '01f3ab01006b', '039a02006b', '019a01006b', '03f3ab01006b', '039a02006b'] 1 2568
+home lost ['03f3ab01006b', '01f3ab01006b', '039a02006b', '019a01006b', '03f3ab01006b', '039a02006b'] 1 2865
+home busy ['03f3ab01006b', '01f3ab01006b', '039a02006b', '019a01006b'] 2 4895
+home offset ['03f3ab01006b', '01f3ab01006b', '039a02006b', '019a01006b', '03f3ab01006b', '039a02006b'] 2 5115
+home silent ['03f3ab01006b', '01f3ab01006b', '039a02006b', '019a01006b', '03f3ab01006b', '039a02006b'] 2 5115
+PASS hint, lock, blind OPS and fresh check 1 2290
+PASS hint, lock, blind OPS and fresh check 2 2490
+PASS hint, lock, blind OPS and fresh check 3 2390
+PASS transient camera outage does not replay jobs
+changed 1 9 6 1 3 2

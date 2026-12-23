@@ -1,0 +1,241 @@
+..\Application\Src\app_chassis_task.c: In function 'APP_NavTask':
+..\Application\Src\app_chassis_task.c:1960:70: warning: '%d' directive output may be truncated writing between 1 and 3 bytes into a region of size between 2 and 20 [-Wformat-truncation=]
+ 1960 |             snprintf(qr_show, sizeof(qr_show), "%d%d%d+%d%d%d+%d%d%d+%d%d%d",
+      |                                                                      ^~
+..\Application\Src\app_chassis_task.c:1960:48: note: directive argument in the range [0, 255]
+ 1960 |             snprintf(qr_show, sizeof(qr_show), "%d%d%d+%d%d%d+%d%d%d+%d%d%d",
+      |                                                ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+..\Application\Src\app_chassis_task.c:1960:48: note: directive argument in the range [0, 255]
+..\Application\Src\app_chassis_task.c:1960:48: note: directive argument in the range [0, 255]
+..\Application\Src\app_chassis_task.c:1960:13: note: 'snprintf' output between 16 and 40 bytes into a destination of size 32
+ 1960 |             snprintf(qr_show, sizeof(qr_show), "%d%d%d+%d%d%d+%d%d%d+%d%d%d",
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ 1961 |                      vision_qr[0],  vision_qr[1],  vision_qr[2],
+      |                      ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ 1962 |                      vision_qr[3],  vision_qr[4],  vision_qr[5],
+      |                      ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ 1963 |                      vision_qr[6],  vision_qr[7],  vision_qr[8],
+      |                      ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ 1964 |                      vision_qr[9],  vision_qr[10], vision_qr[11]);
+      |                      ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+..\Application\Src\app_chassis_task.c:2194:91: warning: '"' directive output may be truncated writing 1 byte into a region of size between 0 and 13 [-Wformat-truncation=]
+ 2194 |                 snprintf(buf1, sizeof(buf1), "page0.t1.txt=\"N:%u/3 X:%ld Y:%ld Q:%ld E:%u\"",
+      |                                                                                           ^~
+..\Application\Src\app_chassis_task.c:2194:17: note: 'snprintf' output between 37 and 70 bytes into a destination of size 48
+ 2194 |                 snprintf(buf1, sizeof(buf1), "page0.t1.txt=\"N:%u/3 X:%ld Y:%ld Q:%ld E:%u\"",
+      |                 ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ 2195 |                          (unsigned)app_dbg_grab_cycles, (long)raw_track_dbg_dx,
+      |                          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ 2196 |                          (long)raw_track_dbg_dy, (long)(raw_track_dbg_qh_target / 10),
+      |                          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ 2197 |                          (unsigned)rtf_grab_abort_reason);
+      |                          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+..\Core\Src\freertos.c: In function 'vApplicationStackOverflowHook':
+..\Core\Src\freertos.c:106:48: warning: unused parameter 'xTask' [-Wunused-parameter]
+  106 | void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName)
+..\Core\Src\freertos.c:106:68: warning: unused parameter 'pcTaskName' [-Wunused-parameter]
+  106 | void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName)
+      |                                                       ~~~~~~~~~~~~~^~~~~~~~~~
+..\Core\Src\freertos.c: In function 'StartDefaultTask':
+..\Core\Src\freertos.c:182:29: warning: unused parameter 'argument' [-Wunused-parameter]
+  182 | void StartDefaultTask(void *argument)
+      |                       ~~~~~~^~~~~~~~
+..\Drivers\STM32F4xx_HAL_Driver\Src\stm32f4xx_hal_flash_ex.c: In function 'FLASH_MassErase':
+..\Drivers\STM32F4xx_HAL_Driver\Src\stm32f4xx_hal_flash_ex.c:948:60: warning: unused parameter 'Banks' [-Wunused-parameter]
+  948 | static void FLASH_MassErase(uint8_t VoltageRange, uint32_t Banks)
+      |                                                   ~~~~~~~~~^~~~~
+..\Drivers\STM32F4xx_HAL_Driver\Src\stm32f4xx_hal_flash_ex.c: In function 'FLASH_OB_EnableWRP':
+..\Drivers\STM32F4xx_HAL_Driver\Src\stm32f4xx_hal_flash_ex.c:1027:74: warning: unused parameter 'Banks' [-Wunused-parameter]
+ 1027 | static HAL_StatusTypeDef FLASH_OB_EnableWRP(uint32_t WRPSector, uint32_t Banks)
+      |                                                                 ~~~~~~~~~^~~~~
+..\Drivers\STM32F4xx_HAL_Driver\Src\stm32f4xx_hal_flash_ex.c: In function 'FLASH_OB_DisableWRP':
+..\Drivers\STM32F4xx_HAL_Driver\Src\stm32f4xx_hal_flash_ex.c:1063:75: warning: unused parameter 'Banks' [-Wunused-parameter]
+ 1063 | static HAL_StatusTypeDef FLASH_OB_DisableWRP(uint32_t WRPSector, uint32_t Banks)
+      |                                                                  ~~~~~~~~~^~~~~
+..\BSP\Src\bsp_hecal.c:233:13: warning: 'gen_axis_begin' defined but not used [-Wunused-function]
+  233 | static void gen_axis_begin(uint8_t addr, float dist, float vmax, float amax)
+      |             ^~~~~~~~~~~~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Trig_Encoder_Cal':
+..\BSP\Src\chassis\X_V2.c:50:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+   50 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Reset_Motor':
+..\BSP\Src\chassis\X_V2.c:69:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+   69 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Reset_CurPos_To_Zero':
+..\BSP\Src\chassis\X_V2.c:88:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+   88 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Reset_Clog_Pro':
+..\BSP\Src\chassis\X_V2.c:107:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  107 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Restore_Motor':
+..\BSP\Src\chassis\X_V2.c:126:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  126 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Multi_Motor_Cmd':
+..\BSP\Src\chassis\X_V2.c:148:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  148 |   uint16_t i = 0, j = 0, len = 0; __IO static uint8_t cmd[MMCL_LEN] = {0};
+      |   ^~~~~~~~
+..\BSP\Src\chassis\X_V2.c:194:28: warning: variable 'dummy' set but not used [-Wunused-but-set-variable]
+  194 |         { volatile uint8_t dummy; while (__HAL_UART_GET_FLAG(&huart5, UART_FLAG_RXNE)) { dummy = huart5.Instance->DR; } }
+      |                            ^~~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_En_Control':
+..\BSP\Src\chassis\X_V2.c:222:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  222 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Vel_Control':
+..\BSP\Src\chassis\X_V2.c:247:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  247 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Pos_Control':
+..\BSP\Src\chassis\X_V2.c:276:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  276 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Stop_Now':
+..\BSP\Src\chassis\X_V2.c:305:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  305 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Synchronous_motion':
+..\BSP\Src\chassis\X_V2.c:325:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  325 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Origin_Set_O':
+..\BSP\Src\chassis\X_V2.c:348:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  348 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Origin_Trigger_Return':
+..\BSP\Src\chassis\X_V2.c:370:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  370 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Origin_Interrupt':
+..\BSP\Src\chassis\X_V2.c:390:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  390 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Origin_Read_Params':
+..\BSP\Src\chassis\X_V2.c:409:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  409 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Origin_Modify_Params':
+..\BSP\Src\chassis\X_V2.c:436:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  436 |   __IO static uint8_t cmd[32] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Auto_Return_Sys_Params_Timed':
+..\BSP\Src\chassis\X_V2.c:476:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  476 |   uint8_t i = 0; __IO static uint8_t cmd[16] = {0};
+      |   ^~~~~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Read_Sys_Params':
+..\BSP\Src\chassis\X_V2.c:525:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  525 |   uint8_t i = 0; __IO static uint8_t cmd[16] = {0};
+      |   ^~~~~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Modify_Motor_ID':
+..\BSP\Src\chassis\X_V2.c:571:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  571 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Modify_MicroStep':
+..\BSP\Src\chassis\X_V2.c:594:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  594 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Modify_PDFlag':
+..\BSP\Src\chassis\X_V2.c:616:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  616 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Read_Opt_Param_Sta':
+..\BSP\Src\chassis\X_V2.c:635:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  635 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Modify_Motor_Type':
+..\BSP\Src\chassis\X_V2.c:655:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  655 |   __IO static uint8_t cmd[16] = {0}; uint8_t mot_type = 0;
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Modify_Firmware_Type':
+..\BSP\Src\chassis\X_V2.c:687:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  687 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Modify_Ctrl_Mode':
+..\BSP\Src\chassis\X_V2.c:710:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  710 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Modify_Motor_Dir':
+..\BSP\Src\chassis\X_V2.c:733:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  733 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Modify_Lock_Btn':
+..\BSP\Src\chassis\X_V2.c:756:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  756 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Modify_S_Vel':
+..\BSP\Src\chassis\X_V2.c:779:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  779 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Modify_OM_mA':
+..\BSP\Src\chassis\X_V2.c:802:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  802 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Modify_FOC_mA':
+..\BSP\Src\chassis\X_V2.c:826:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  826 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Read_PID_Params':
+..\BSP\Src\chassis\X_V2.c:848:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  848 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Modify_PID_Params':
+..\BSP\Src\chassis\X_V2.c:870:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  870 |   __IO static uint8_t cmd[20] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Read_DMX512_Params':
+..\BSP\Src\chassis\X_V2.c:902:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  902 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Modify_DMX512_Params':
+..\BSP\Src\chassis\X_V2.c:929:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  929 |   __IO static uint8_t cmd[32] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Read_Pos_Window':
+..\BSP\Src\chassis\X_V2.c:963:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  963 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Modify_Pos_Window':
+..\BSP\Src\chassis\X_V2.c:983:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+  983 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Read_Otocp':
+..\BSP\Src\chassis\X_V2.c:1005:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+ 1005 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Modify_Otocp':
+..\BSP\Src\chassis\X_V2.c:1027:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+ 1027 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Read_Heart_Protect':
+..\BSP\Src\chassis\X_V2.c:1053:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+ 1053 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Modify_Heart_Protect':
+..\BSP\Src\chassis\X_V2.c:1073:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+ 1073 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Read_Integral_Limit':
+..\BSP\Src\chassis\X_V2.c:1097:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+ 1097 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Modify_Integral_Limit':
+..\BSP\Src\chassis\X_V2.c:1117:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+ 1117 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Read_System_State_Params':
+..\BSP\Src\chassis\X_V2.c:1144:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+ 1144 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+..\BSP\Src\chassis\X_V2.c: In function 'Emm_V5_Read_Motor_Conf_Params':
+..\BSP\Src\chassis\X_V2.c:1163:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+ 1163 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~
+In file included from ..\BSP\Src\chassis\tower_axis.c:211:
+..\BSP\Src\chassis\provincial_home.inc: In function 'home_enable':
+..\BSP\Src\chassis\provincial_home.inc:76:3: warning: 'static' is not at beginning of declaration [-Wold-style-declaration]
+   76 |   __IO static uint8_t cmd[16] = {0};
+      |   ^~~~

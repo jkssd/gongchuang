@@ -1,0 +1,7 @@
+..\Core\Src\freertos.c:200:6:PoseTaskEntry	0	static
+..\Core\Src\freertos.c:214:6:NavTaskEntry	0	static
+..\Core\Src\freertos.c:106:6:vApplicationStackOverflowHook	0	static
+..\Core\Src\freertos.c:119:6:MX_FREERTOS_Init	8	static
+..\Core\Src\freertos.c:182:6:StartDefaultTask	8	static
+..\Core\Src\freertos.c:228:6:MapTaskEntry	0	static
+..\Core\Src\freertos.c:235:195:TowerTaskEntry	0	static

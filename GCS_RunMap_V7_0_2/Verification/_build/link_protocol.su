@@ -1,0 +1,7 @@
+..\Application\Src\link_protocol.c:16:10:link_crc16_ccitt	16	static
+..\Application\Src\link_protocol.c:31:8:link_cobs_encode	20	static
+..\Application\Src\link_protocol.c:64:8:link_cobs_decode	20	static
+..\Application\Src\link_protocol.c:86:8:link_encode_message	264	static
+..\Application\Src\link_protocol.c:115:6:link_decoder_init	0	static
+..\Application\Src\link_protocol.c:120:6:link_decoder_reset_partial	0	static
+..\Application\Src\link_protocol.c:150:6:link_decoder_feed	520	static

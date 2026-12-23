@@ -1,0 +1,8 @@
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\Verification\_build\test4.c:187:13:boot_abort	8	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\Verification\_build\test4.c:1305:13:stage4_recheck	8	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\Verification\_build\test4.c:1315:16:stage4_claw_move	8	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\Verification\_build\test4.c:1886:13:format_home_ack	0	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\Verification\_build\test4.c:504:6:APP_PoseTask	32	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\Verification\_build\test4.c:1621:6:APP_MapTask	88	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\Verification\_build\test4.c:1911:6:APP_NavTask	360	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\Verification\_build\test4.c:2337:6:APP_TowerTask	32	static

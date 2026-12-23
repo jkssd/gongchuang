@@ -1,0 +1,204 @@
+夹爪实测值更新为 350 / 80 / 510。编译完成，以下为已执行部分，按用户要求停止后续仿真。
+
+--- build ---
+Toolchain arm-none-eabi-gcc (Arm GNU Toolchain 14.3.Rel1 (Build arm-14.174)) 14.3.1 20250623
+Building 69 source files based on uvprojx
+extra diagnostics: 55
+runmap Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       85384 B       128 KB     65.14%
+
+             RAM:       41248 B       128 KB     31.47%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 85384 bytes thru 0x8014d87
+runmap_route Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       67868 B       128 KB     51.78%
+
+             RAM:       40256 B       128 KB     30.71%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 67868 bytes thru 0x801091b
+radar_bench Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       42964 B       128 KB     32.78%
+
+             RAM:       35976 B       128 KB     27.45%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 42964 bytes thru 0x800a7d3
+test2 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       61192 B       128 KB     46.69%
+
+             RAM:       33256 B       128 KB     25.37%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 61192 bytes thru 0x800ef07
+test3 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       68904 B       128 KB     52.57%
+
+             RAM:       33360 B       128 KB     25.45%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 68904 bytes thru 0x8010d27
+test4 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       70940 B       128 KB     54.12%
+
+             RAM:       34160 B       128 KB     26.06%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 70940 bytes thru 0x801151b
+test5 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       70940 B       128 KB     54.12%
+
+             RAM:       34160 B       128 KB     26.06%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 70940 bytes thru 0x801151b
+
+--- stations_test ---
+test_one_pair_only (__main__.HomeTests.test_one_pair_only) ... ok
+test_all_six_orders_share_the_entire_placement (__main__.StationTests.test_all_six_orders_share_the_entire_placement) ... ok
+test_storage_reacquire_keeps_claw_at_80 (__main__.StationTests.test_storage_reacquire_keeps_claw_at_80) ... ok
+test_storage_uses_80_before_same_pnp (__main__.StationTests.test_storage_uses_80_before_same_pnp) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 1.776s
+
+OK
+
+--- home_wire ---
+GO {3: 2, 1: 2} []
+HOLD {3: None, 1: 2} ['page0.t1.txt="WARN:7 Q:-- D:02"']
+HOLD {3: None, 1: 2} ['page0.t1.txt="WARN:7 Q:-- D:02"']
+HOLD {3: None, 1: 2} ['page0.t1.txt="WARN:7 Q:-- D:02"']
+GO {3: b'\x01\xf3\x02k\x01\x9a\x02k\x03\x9a\x02k', 1: 2} []
+HOLD {3: 226, 1: 2} ['page0.t1.txt="WARN:7 Q:E2 D:02"']
+HOLD {3: 2, 1: 238} ['page0.t1.txt="WARN:7 Q:02 D:EE"']
+HOLD {3: None, 1: 2} ['page0.t1.txt="WARN:7 Q:-- D:02"']
+HOLD {3: None, 1: 226} ['page0.t1.txt="WARN:7 Q:-- D:E2"']
+HOLD {3: 159, 1: 18} ['page0.t1.txt="WARN:7 Q:9F D:12"']
+HOLD {3: 2, 1: -1} ['page0.t1.txt="WARN:7 Q:02 D:--"']
+HOLD {3: b'\x01\x9a\x02k', 1: 2} ['page0.t1.txt="WARN:7 Q:-- D:02"']
+HOLD {3: b'\x03\x9a\x02j', 1: 2} ['page0.t1.txt="WARN:7 Q:-- D:02"']
+HOLD {3: b'\x03\xf3\x02k', 1: 2} ['page0.t1.txt="WARN:7 Q:-- D:02"']
+HOLD {3: b'\x03\x9a\x02', 1: 2} ['page0.t1.txt="WARN:7 Q:-- D:02"']
+PASS USART3 polling, stale, missing and malformed replies, latched home, screen.
+
+--- home_timing ---
+Model busy window 0 ms [(1215, '03f3ab01006b'), (1240, '01f3ab01006b'), (1265, '039a02006b'), (1292, '019a01006b')] []
+Model busy window 1 ms [(1215, '03f3ab01006b'), (1240, '01f3ab01006b'), (1265, '039a02006b'), (1292, '019a01006b')] []
+Model busy window 10 ms [(1215, '03f3ab01006b'), (1240, '01f3ab01006b'), (1265, '039a02006b'), (1292, '019a01006b')] []
+Model busy window 20 ms [(1215, '03f3ab01006b'), (1240, '01f3ab01006b'), (1265, '039a02006b'), (1292, '019a01006b')] []
+Model busy window 25 ms [(1215, '03f3ab01006b'), (1240, '01f3ab01006b'), (1265, '039a02006b'), (1292, '019a01006b')] []
+PASS no lost first trigger in synthetic busy-window tests.
+
+--- clawtests ---
+PASS runmap normal 350 -> 80 -> 350 before first transfer, TX only
+PASS runmap normal 655 -> 80 -> 655 before first transfer, TX only
+PASS runmap normal 0 -> 80 -> 0 before first transfer, TX only
+PASS runmap reacquire 350 -> 80 -> 350 before first transfer, TX only
+PASS runmap reacquire 655 -> 80 -> 655 before first transfer, TX only
+PASS runmap reacquire 0 -> 80 -> 0 before first transfer, TX only
+PASS runmap enter local TX retry or controlled stop
+PASS runmap restore local TX retry or controlled stop
+PASS runmap enter-once local TX retry or controlled stop
+PASS runmap restore-once local TX retry or controlled stop
+PASS test4 normal 350 -> 80 -> 350 before first transfer, TX only
+PASS test4 normal 655 -> 80 -> 655 before first transfer, TX only
+PASS test4 normal 0 -> 80 -> 0 before first transfer, TX only
+PASS test4 reacquire 350 -> 80 -> 350 before first transfer, TX only
+PASS test4 reacquire 655 -> 80 -> 655 before first transfer, TX only
+PASS test4 reacquire 0 -> 80 -> 0 before first transfer, TX only
+PASS test4 enter local TX retry or controlled stop
+PASS test4 restore local TX retry or controlled stop
+PASS test4 enter-once local TX retry or controlled stop
+PASS test4 restore-once local TX retry or controlled stop
+PASS test5 normal 350 -> 80 -> 350 before first transfer, TX only
+PASS test5 normal 655 -> 80 -> 655 before first transfer, TX only
+PASS test5 normal 0 -> 80 -> 0 before first transfer, TX only
+PASS test5 reacquire 350 -> 80 -> 350 before first transfer, TX only
+PASS test5 reacquire 655 -> 80 -> 655 before first transfer, TX only
+PASS test5 reacquire 0 -> 80 -> 0 before first transfer, TX only
+PASS test5 enter local TX retry or controlled stop
+PASS test5 restore local TX retry or controlled stop
+PASS test5 enter-once local TX retry or controlled stop
+PASS test5 restore-once local TX retry or controlled stop
+PASS all five firmware images: USART6 TX only at 115200, no RX or servo read. No 80 command in tests 2/3.
+
+--- checks ---
+PASS ('runmap', 0, 0, 0) one session. sim ms, mm, yaw deg: (500, 0.0, 0.0)
+PASS ('test4', 0, 0, -8) one session. sim ms, mm, yaw deg: (1340, 0.0, 0.6065581872518351)
+PASS ('test4', 0, 30, -5) one session. sim ms, mm, yaw deg: (1740, 1.0085556230126282, 0.06276870027025439)
+PASS ('test5', 0, 30, -5) one session. sim ms, mm, yaw deg: (1740, 1.0085556230126282, 0.06276870027025439)
+PASS ('test5', 85, -44, 6) one session. sim ms, mm, yaw deg: (2340, 0.9627768327726035, 0.024496751452076637)
+PASS ('runmap', 85, -44, 6) one session. sim ms, mm, yaw deg: (2340, 0.9627773212053967, 0.024494628383357586)
+PASS ('runmap', 57, -16, 4, True) one session. sim ms, mm, yaw deg: (1860, 0.9604482076977643, 0.030814658610842493)
+PASS ('runmap', 33, -23, -3, False, 150.0, 40) one session. sim ms, mm, yaw deg: (1820, 1.1984810489921127, 0.02088401434775733)
+PASS early 18 descents after 95 ms; equal XY and lift commands, S4/S5 matched.
+PASS late 18 descents after 920 ms; equal XY and lift commands, S4/S5 matched.
+PASS slowpush 18 descents after 240 ms; equal XY and lift commands, S4/S5 matched.
+PASS gap 18 descents after 180 ms; equal XY and lift commands, S4/S5 matched.
+PASS disconnect1 no lowering, 3 stop commands
+PASS disconnect3 no lowering, 3 stop commands
+PASS jam1 no lowering, 3 stop commands
+PASS jam3 no lowering, 3 stop commands
+PASS independent S5 base/push jams and loss of feedback: no lowering, all axes stopped.
+
+--- extra ---
+PASS S3 actual commands: prelower, update, final moving grasp, direct drop, tray, recover [(1, 320, 200, 140.0), (1, 320, 200, 650.0), (1, 320, 200, 820.6), (0, 300, 200, 0.0), (1, 320, 200, 820.6), (0, 300, 200, 0.0), (1, 320, 200, 510.0), (0, 300, 200, 0.0)]
+PASS R2 anomaly: empty -> stopped before batch, recovery code 22
+PASS R2 anomaly: range -> stopped before batch, recovery code 24
+PASS R2 anomaly: jump -> stopped before batch, recovery code 25
+PASS R2 anomaly: loss -> stopped before batch, recovery code 21
+PASS R2 anomaly: stall -> stopped before batch, recovery code 26
+passed 27 of 27
+
+--- speed_trial ---
+PASS: separate tray and ring rpm, push, lift up/down commands all follow test header in S3/S4/S5. Original unchanged.
+
+--- qrtests ---
+      [UART] 视觉程序就绪，等待 STM32 指令
+      [UART] 发送任务码帧: 452321254312 (共16字节)
+PASS heartbeat, QR format, checksum rejection, non-default task, duplicate QR frames do not stop the chassis after scan.
+PASS Maix <-> ARM: S3 and S4/S5 PnP 20/28 bytes, missing side edges, new token, old/expired/duplicate/corrupt rejected.
+PASS 0 True False lamp [] forward ms [] first QR ms [40]
+PASS 220 True False lamp [] forward ms [] first QR ms [240]
+PASS 420 False False lamp [] forward ms [] first QR ms [440]
+PASS 3100 True False lamp [(500, 10)] forward ms [500, 2500] first QR ms [3120]
+PASS 780 True True lamp [(500, 10)] forward ms [500] first QR ms [800]
+PASS 90000 True False lamp [(500, 10)] forward ms [500, 2500, 4500] first QR ms []
+PASS 760 True False lamp [(500, 10)] forward ms [500] first QR ms [780]
+PASS actual ARM NavTask: scan motor command -> valid code -> release to navigation, zero calls to Motor_Stop. 4 duplicates ignored.
+
+--- test_plan ---
+ARM search across all 300 distinct zone pairs, including goal/permanent zones: Counter({'ok': 189, 'blocked': 111})
+PASS spin, projection, diagonal rejection, obstacle near zone boundary
+runmap (-1, -1) 15 W 31 stage 9 (31, 1034.7987968676375, 1042.2767880707095, 449.63113127850664)
+min island / field / post mm 13.24 4.33 9999
+runmap (11, 17) 15 W 31 stage 9 (31, 1034.8113558051396, 1042.276789303814, 449.63113127850664)
+min island / field / post mm 21.11 4.33 145.13
+runmap (12, 7) 15 W 31 stage 9 (31, 1034.8113558051396, 1042.276789303814, 449.63113127850664)
+min island / field / post mm 21.11 4.33 285.07
+runmap (13, 21) 15 W 37 stage 9 (37, 1034.8010334842284, 1042.2767697804497, 449.6311267705819)
+min island / field / post mm 12.95 4.33 162.82
+runmap None 0 W 31 stage 9 (31, 1033.2769164858414, 1040.501598054743, 449.6083673743157)
+min island / field / post mm 23.02 5.0 146.45
+runmap_route None 0 W 31 stage 9 (31, 1033.3104133622248, 1040.5033854399271, 449.6019656482374)
+min island / field / post mm 22.87 5.0 146.52
+runmap None 15 W 31 stage 9 (31, 1034.8113558051396, 1042.276789303814, 449.63113127850664)
+min island / field / post mm 21.11 4.33 145.13
+runmap_route None 15 W 31 stage 9 (31, 1034.766619680524, 1042.3228642771467, 449.6318713305674)
+min island / field / post mm 21.15 4.28 145.09
+runmap None 30 W 31 stage 9 (31, 1036.8520349637663, 1044.0291831070963, 449.6724148350927)
+min island / field / post mm 19.15 2.67 143.24
+runmap_route None 30 W 31 stage 9 (31, 1036.7936787106858, 1044.1403014894881, 449.66610970817595)
+min island / field / post mm 18.98 2.55 143.26
+runmap None 15 W 31 stage 9 (31, 1034.8113546801653, 1042.2767894128544, 449.63113127850664)
+min island / field / post mm 21.11 4.33 145.13
+PASS planner, full batch and bounded navigation retry
+
+--- test_radar ---
+PASS two independent default-ID links, v6 HELLO, ACK/state/zone, CRC, overflow, matching windows, OPS transform, motion rejection, blind retention, reconnect and MCU replan [(0.0, 0.0), (-480.5, 2.1003321307944134e-05)]
+
+--- v614 ---
+pair valid 7 (-812.0, -13.999944686889648) Counter({4: 35, 5: 35}) Counter({4: 1, 5: 1})
+pair pnp 7 (-811.7000732421875, -12.999947547912598) Counter({4: 35, 5: 35}) Counter({4: 1, 5: 1})
+pair tilt 7 (-811.8289794921875, -15.737823486328125) Counter({4: 35, 5: 35}) Counter({4: 1, 5: 1})
+pair retry 7 (-812.0, -13.999944686889648) Counter({5: 875, 4: 35}) Counter({5: 3, 4: 1})
+pair no_line 1 (-800.0, -21.0) Counter({4: 35, 5: 35}) Counter({4: 1, 5: 1})
+pair second_lost 1 (-800.0, -21.0) Counter({5: 63, 4: 35}) Counter({4: 1, 5: 1})
+pair large 3 (-750.0, -21.0) Counter({4: 35, 5: 35}) Counter({4: 1, 5: 1})
+pair gap 3 (-800.0, -21.0) Counter({4: 35, 5: 35}) Counter({4: 1, 5: 1})
+pair outage 1 None Counter({5: 1260, 4: 35}) Counter({5: 3, 4: 1})

@@ -1,0 +1,31 @@
+PASS runmap normal 450 -> 80 -> 450 before first transfer, TX only
+PASS runmap normal 655 -> 80 -> 655 before first transfer, TX only
+PASS runmap normal 0 -> 80 -> 0 before first transfer, TX only
+PASS runmap reacquire 450 -> 80 -> 450 before first transfer, TX only
+PASS runmap reacquire 655 -> 80 -> 655 before first transfer, TX only
+PASS runmap reacquire 0 -> 80 -> 0 before first transfer, TX only
+PASS runmap enter local TX retry or controlled stop
+PASS runmap restore local TX retry or controlled stop
+PASS runmap enter-once local TX retry or controlled stop
+PASS runmap restore-once local TX retry or controlled stop
+PASS test4 normal 450 -> 80 -> 450 before first transfer, TX only
+PASS test4 normal 655 -> 80 -> 655 before first transfer, TX only
+PASS test4 normal 0 -> 80 -> 0 before first transfer, TX only
+PASS test4 reacquire 450 -> 80 -> 450 before first transfer, TX only
+PASS test4 reacquire 655 -> 80 -> 655 before first transfer, TX only
+PASS test4 reacquire 0 -> 80 -> 0 before first transfer, TX only
+PASS test4 enter local TX retry or controlled stop
+PASS test4 restore local TX retry or controlled stop
+PASS test4 enter-once local TX retry or controlled stop
+PASS test4 restore-once local TX retry or controlled stop
+PASS test5 normal 450 -> 80 -> 450 before first transfer, TX only
+PASS test5 normal 655 -> 80 -> 655 before first transfer, TX only
+PASS test5 normal 0 -> 80 -> 0 before first transfer, TX only
+PASS test5 reacquire 450 -> 80 -> 450 before first transfer, TX only
+PASS test5 reacquire 655 -> 80 -> 655 before first transfer, TX only
+PASS test5 reacquire 0 -> 80 -> 0 before first transfer, TX only
+PASS test5 enter local TX retry or controlled stop
+PASS test5 restore local TX retry or controlled stop
+PASS test5 enter-once local TX retry or controlled stop
+PASS test5 restore-once local TX retry or controlled stop
+PASS all five firmware images: USART6 TX only at 115200, no RX or servo read. No 80 command in tests 2/3.

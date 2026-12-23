@@ -1,0 +1,4 @@
+..\Application\Src\v7_port.c:18:13:irq	20	static
+..\Application\Src\v7_port.c:34:6:USART1_IRQHandler	0	static
+..\Application\Src\v7_port.c:35:6:USART2_IRQHandler	0	static
+..\Application\Src\v7_port.c:80:6:v7_bench	104	static

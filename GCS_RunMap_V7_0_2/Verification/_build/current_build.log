@@ -1,0 +1,45 @@
+Toolchain arm-none-eabi-gcc (Arm GNU Toolchain 14.3.Rel1 (Build arm-14.174)) 14.3.1 20250623
+Building 69 source files based on uvprojx
+extra diagnostics: 55
+runmap Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       90660 B       128 KB     69.17%
+
+             RAM:       41344 B       128 KB     31.54%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 90660 bytes thru 0x8016223
+runmap_route Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       71748 B       128 KB     54.74%
+
+             RAM:       40328 B       128 KB     30.77%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 71748 bytes thru 0x8011843
+radar_bench Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       44552 B       128 KB     33.99%
+
+             RAM:       36000 B       128 KB     27.47%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 44552 bytes thru 0x800ae07
+test2 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       64416 B       128 KB     49.15%
+
+             RAM:       33488 B       128 KB     25.55%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 64416 bytes thru 0x800fb9f
+test3 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       72768 B       128 KB     55.52%
+
+             RAM:       33592 B       128 KB     25.63%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 72768 bytes thru 0x8011c3f
+test4 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       74820 B       128 KB     57.08%
+
+             RAM:       34416 B       128 KB     26.26%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 74820 bytes thru 0x8012443
+test5 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       74820 B       128 KB     57.08%
+
+             RAM:       34416 B       128 KB     26.26%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 74820 bytes thru 0x8012443

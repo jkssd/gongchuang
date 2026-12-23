@@ -1,0 +1,54 @@
+V7.0.2 第一批，固定 11、17 区，260 rpm。复位预张放料 300，四五阶段校准 80，第五阶段重拍前重发 80，闭合 510。
+旧固件两份全片备份一致 SHA256 49d3af6b4dcdcbc70ce7f373341f218742614f44c1594c9db75ff237cac902cf
+烧录后回读程序与 HEX 和 BIN 全部逐字节一致，86292 字节 SHA256 841862cb382c35b2e69841fc6e5d0564c57739821f86afbf079c2c5ba1a79567
+全片回读 SHA256 93a45b0c214210a9c83b62984240bc47cfec64024b9c3d1100bd8d1e75f48e69
+程序尾至 0x08020000 均为 FF，后 384 KiB 与原片逐字节一致，含标定区。
+写后保持暂停，DHCSR=0x00030003，未复位，未启动运动。
+
+claw_unit.py 检查通过。复位、预张与释放共用 300，关闭 510。两站校准包括 0、1、2 次重拍，暂存区重拍前再次发 80。发送内容与等待时间已检查，实际开度待实车确认。未运行整车仿真。
+与 V7.0.1 比较，gcs 下仅更改 bus_servo.h 和 app_chassis_task.c。编译警告同原版 55 条。
+Toolchain arm-none-eabi-gcc (Arm GNU Toolchain 14.3.Rel1 (Build arm-14.174)) 14.3.1 20250623
+Building 69 source files based on uvprojx
+extra diagnostics: 55
+runmap Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       86292 B       128 KB     65.84%
+
+             RAM:       41312 B       128 KB     31.52%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 86292 bytes thru 0x8015113
+runmap_route Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       68740 B       128 KB     52.44%
+
+             RAM:       40312 B       128 KB     30.76%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 68740 bytes thru 0x8010c83
+radar_bench Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       43108 B       128 KB     32.89%
+
+             RAM:       35976 B       128 KB     27.45%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 43108 bytes thru 0x800a863
+test2 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       61320 B       128 KB     46.78%
+
+             RAM:       33264 B       128 KB     25.38%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 61320 bytes thru 0x800ef87
+test3 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       69032 B       128 KB     52.67%
+
+             RAM:       33368 B       128 KB     25.46%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 69032 bytes thru 0x8010da7
+test4 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       71068 B       128 KB     54.22%
+
+             RAM:       34168 B       128 KB     26.07%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 71068 bytes thru 0x801159b
+test5 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       71084 B       128 KB     54.23%
+
+             RAM:       34168 B       128 KB     26.07%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 71084 bytes thru 0x80115ab

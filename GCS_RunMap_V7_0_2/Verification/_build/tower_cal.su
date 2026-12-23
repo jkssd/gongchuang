@@ -1,0 +1,5 @@
+..\BSP\Src\chassis\tower_cal.c:35:9:TowerCal_Load	20	static
+..\BSP\Src\chassis\tower_cal.c:66:9:TowerCal_Save	72	static
+..\BSP\Src\chassis\tower_cal.c:140:6:TowerCal_Erase	32	static
+..\BSP\Src\chassis\tower_cal.c:184:9:TowerCal_SaveCurrent	16	static
+..\BSP\Src\chassis\tower_cal.c:212:6:TowerCal_ApplyAfterHome	40	static

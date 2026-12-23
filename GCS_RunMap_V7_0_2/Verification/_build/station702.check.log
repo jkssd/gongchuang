@@ -1,0 +1,13 @@
+PASS E105/R24 pose, reserved cell only, retained updates and normal guard outside work
+PASS forward/reverse, left/right, single 180, interrupted pivot, 15 mid-lane stops
+during stage 9 PnP (-5.549328804016113, -899.0562744140625, 3.9205601732122304) depart (7.083659648895264, -822.9181518554688, 0.5876537561416626) counts Counter({4: 203})
+queued stage 9 PnP (-5.549328804016113, -899.0562744140625, 3.9205601732122304) depart (7.083659648895264, -822.9942626953125, 0.5876537561416626) counts Counter({4: 195})
+stuck stage 118 PnP (-5.549328804016113, -899.0562744140625, 3.9205601732122304) depart None counts Counter({4: 101})
+lost stage 118 PnP (-5.549328804016113, -899.0562744140625, 3.9205601732122304) depart None counts Counter({4: 1})
+PASS queued and mid-return reports, real stop coordinates, stale/stalled stops, no repeated transfers
+launch trigger (7929, 1004.9866323158258, 1009.4853000358011, 90.0) repaired from [(9094, 960.9586181640625, 961.0545043945312, 90.0)] stage 9 R 6
+pivot trigger (13674, 960.707297672524, 874.6002828168859, 110.39182271943933) repaired from [(13924, 960.707275390625, 874.6002807617188, 112.20211791992188)] stage 9 R 6
+lane trigger (29184, 26.866708974050624, 386.4911017651434, 269.8886485465121) repaired from [(29434, 26.866710662841797, 372.7563781738281, 269.8886413574219)] stage 9 R 6
+PASS dynamic inputs at launch, during a pivot and mid-lane; no task replay
+PASS 588 measured starts on four map layouts, stages 2 to 6, nominal/+16/-13 mm
+PASS newly blocked retreat, brake on second post, E118 R19, no repeated job

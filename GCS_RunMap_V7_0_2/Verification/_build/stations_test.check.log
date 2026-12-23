@@ -1,0 +1,9 @@
+test_only_failed_axis_retried (__main__.HomeTests.test_only_failed_axis_retried) ... ok
+test_all_six_orders_share_the_entire_placement (__main__.StationTests.test_all_six_orders_share_the_entire_placement) ... ok
+test_storage_reacquire_keeps_claw_at_80 (__main__.StationTests.test_storage_reacquire_keeps_claw_at_80) ... ok
+test_storage_uses_80_before_same_pnp (__main__.StationTests.test_storage_uses_80_before_same_pnp) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 4.053s
+
+OK

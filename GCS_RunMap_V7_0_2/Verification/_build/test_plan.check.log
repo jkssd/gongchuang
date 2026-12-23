@@ -1,0 +1,43 @@
+Disconnected 3 5
+ARM search across all 300 distinct zone pairs, including goal/permanent zones: Counter({'ok': 299, 'blocked': 1})
+PASS spin, projection, diagonal rejection, obstacle near zone boundary
+runmap (-1, -1) 15 W 20 stage 9 (20, 1034.750609807291, 1042.4765907190806, 449.8886478402544)
+min island / field / post mm 22.8 4.75 9999
+field outside dock 32.78
+runmap (11, 17) 15 W 20 stage 9 (20, 1034.747797380872, 1042.3740432309432, 449.8886478402544)
+min island / field / post mm 29.73 4.85 174.73
+field outside dock 95.43
+runmap (12, 3) 15 W 31 stage 9 (31, 1034.7549032394916, 1042.374206066609, 809.8886507993248)
+min island / field / post mm 29.7 4.85 162.87
+field outside dock 33.05
+runmap (12, 7) 15 W 20 stage 9 (20, 1034.747797380872, 1042.3740432309432, 449.8886478402544)
+min island / field / post mm 29.73 4.85 315.29
+field outside dock 95.43
+runmap (13, 21) 15 W 24 stage 9 (24, 1034.753455846427, 1042.28364769618, 809.8886454605747)
+min island / field / post mm 22.82 4.94 229.88
+field outside dock 32.77
+runmap (3, 7) 15 W 30 stage 9 (30, 1034.7496360699945, 1042.374225697139, 809.8886507993248)
+min island / field / post mm 22.85 4.85 162.87
+field outside dock 32.93
+runmap None 0 W 30 stage 9 (30, 1034.3096184073538, 1041.1054537656937, 809.8809557507876)
+min island / field / post mm 23.17 5.0 163.17
+field outside dock 33.37
+runmap_route None 0 W 30 stage 9 (30, 1034.3109857862444, 1040.6400211958976, 809.8802075318249)
+min island / field / post mm 23.08 5.0 163.67
+field outside dock 33.18
+runmap None 15 W 30 stage 9 (30, 1034.7496360699945, 1042.374225697139, 809.8886507993248)
+min island / field / post mm 22.85 4.85 162.87
+field outside dock 32.93
+runmap_route None 15 W 30 stage 9 (30, 1034.4980959207892, 1042.278893762485, 809.8899115046888)
+min island / field / post mm 22.82 4.95 162.57
+field outside dock 33.04
+runmap None 30 W 30 stage 9 (30, 1034.9792559555037, 1044.0472261383654, 809.9012152249878)
+min island / field / post mm 21.38 3.21 161.3
+field outside dock 31.04
+runmap_route None 30 W 30 stage 9 (30, 1034.9426271938346, 1044.4783787254357, 809.9002727973515)
+min island / field / post mm 21.09 2.78 161.3
+field outside dock 31.21
+runmap None 15 W 30 stage 9 (30, 1034.7518037612986, 1042.3742250735052, 809.8886507993248)
+min island / field / post mm 22.85 4.85 162.87
+field outside dock 32.93
+PASS planner, full batch and bounded navigation retry

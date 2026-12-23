@@ -1,0 +1,12 @@
+..\BSP\Src\bsp_raw_track.c:477:13:stage3_base_stop	8	static
+..\BSP\Src\bsp_raw_track.c:404:14:clampf	16	static
+..\BSP\Src\bsp_raw_track.c:467:14:stage3_yaw_rate	0	static
+..\BSP\Src\bsp_raw_track.c:53:6:RawTrack_Init	16	static
+..\BSP\Src\bsp_raw_track.c:84:6:RawTrack_SetReturnOnLoss	0	static
+..\BSP\Src\bsp_raw_track.c:93:6:RawTrack_Stop	8	static
+..\BSP\Src\bsp_raw_track.c:109:9:RawTrack_ServoTick	72	static
+..\BSP\Src\bsp_raw_track.c:336:9:RawTrack_InWindow	0	static
+..\BSP\Src\bsp_raw_track.c:343:9:RawTrack_StableCount	0	static
+..\BSP\Src\bsp_raw_track.c:344:9:RawTrack_Stale	0	static
+..\BSP\Src\bsp_raw_track.c:346:6:RawTrack_LatestDelta	0	static
+..\BSP\Src\bsp_raw_track.c:490:9:RawTrack_Stage3Grab	304	static

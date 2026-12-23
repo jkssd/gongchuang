@@ -1,0 +1,12 @@
+yaw 2 jitter 0 non-dock edge 32.93 wheel scale 1.0 stage 9 reason 0 detail 0 trims 1 min wall/edge 22.85 0.21
+yaw -1.8 jitter 0 non-dock edge 32.93 wheel scale 1.0 stage 9 reason 0 detail 0 trims 1 min wall/edge 22.85 0.68
+yaw 0.7 jitter 0 non-dock edge 32.93 wheel scale 1.0 stage 9 reason 0 detail 0 trims 1 min wall/edge 22.85 3.3
+yaw 0 jitter 0 non-dock edge 33.69 wheel scale 0.995 stage 9 reason 0 detail 0 trims 0 min wall/edge 13.53 5.0
+yaw -1.2 jitter 0 non-dock edge 32.73 wheel scale 1.005 stage 9 reason 0 detail 0 trims 1 min wall/edge 20.24 2.1
+yaw 0 jitter 0.2 non-dock edge 32.93 wheel scale 1.0 stage 9 reason 0 detail 0 trims 0 min wall/edge 22.85 4.85
+PASS field limit, 03+07 startup trim, simulated wheel scale
+OPS point yaw 2 wheel scale 1.0 stage 9 reason 0 home offset flag 0 last xyz (29, 1034.7496347118708, 1042.3742373622629, 809.8886513831122)
+OPS point yaw -2 wheel scale 1.0 stage 9 reason 0 home offset flag 0 last xyz (29, 1034.7551845816643, 1042.3742347717919, 809.8886499826206)
+OPS point yaw 0 wheel scale 0.995 stage 9 reason 0 home offset flag 0 last xyz (29, 1034.4459865694948, 1042.1208283645708, 809.8886507993248)
+OPS point yaw 0 wheel scale 1.005 stage 9 reason 0 home offset flag 0 last xyz (29, 1034.7440103898343, 1042.6203107335737, 809.8886507993248)
+PASS OPS point startup yaw and simulated wheel scale

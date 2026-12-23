@@ -1,0 +1,305 @@
+﻿V7.0.2   工位回位与按制动后实际位姿恢复导航
+验证范围为 PC 上的主控 ARM 指令仿真、相机合成图和协议检查。未将本版烧写到实车，未复位或驱动实车。
+工位作业与回位仅在本工位格内跳过车身外廓判定。回位完成后使用实际 OPS 位置继续规划。
+重规划时按新封锁格、停车位置和航向选择直行、倒退、左转、右转、原地掉头。04 原有出入库动作与工位微调单独处理。
+station702 在 4 种布局下检查 588 个模拟起点。P4 故障位置来自旧版记录，后续 PnP、打滑及动态障碍均为模拟输入。未接入实车雷达。
+夹爪沿用当前 bus_servo.h 的 450、570，测试匹配指令和校验字节。没有修改夹爪参数。
+默认 03、07 封锁，V7_CENTER_ONLY=1，V7_OPS_CALIBRATION=0。路径预览中只有第 1 段同时改变 X 和 Y。
+两种模式的 300 组两格组合各有 299 组连通，只有 03+05 阻断起点。另测 455 组三障碍布局。
+直行试验每次 1360 mm，模拟 2° 初始偏航、4% 横向速度偏差、6% 驱动损失、附加角速度和 18 ms 一阶惯性。
+对照只去掉横向和角速度修正，保留纵向调速。另以整数轮速命令重新解算车体速度。四个朝向各正反一次。
+整数转速试验从第一组非零轮速开始至终点制动，3712 组输出沿线方向均未停转或反向。未测真实摩擦、负载、总线时序和驱动器响应。
+UART5 接收测试模拟 DMA 和 0x36 帧，注入连续丢帧、错地址、错尾和单轮位置跳变。标定试验只证明发帧逻辑，不能证明硬件已释放。
+视觉测试的真值来自合成图和注入的位移误差。第三、四阶段不依赖未经实测的绝对参考点。运动中和转场时须实测净空。
+GNU 额外 55 条诊断包含 45 条声明顺序、6 条未用参数、2 条字符串截断可能性、未使用的变量及函数各 1 条。
+
+Keil 默认重建
+linking...
+creating hex file...
+"gcs\gcs.elf" - 0 Error(s), 0 Warning(s).
+Build Time Elapsed:  00:00:04
+gcs/MDK-ARM/gcs/gcs.hex 与 V7_OPS_FirstBatch.hex 逐字节相同。
+0e8c775bcff4aefe17ea452e5626a098f8f3ae2775b336dabb4f094b7b8bab73  Firmware/V7_Zones_FirstBatch.hex
+9830e983451ac8d1c3d06e039ba24a7cfd2a7546c996056a1c16645bd97c6c0e  Firmware/V7_Zones_FirstBatch.elf
+d6750c57e39b75918133313e82aa67bedb714be47c4cbe17ceea08e6bf281981  Firmware/V7_Zones_Slow.hex
+960a244a15547e5fe52b5a0e996fab94a9f2ab7debabcc88ba388fee07e8e98f  Firmware/V7_Zones_Slow.elf
+84d7f08db30917c5e4c1ed2ad9749d1cc1d3a4fddb493ccbcfa755b6d766a558  Firmware/V7_OPS_FirstBatch.hex
+c740a7f8b98b520bbd2f16f31b298e9e77a73619926876cb3897ec008cfbdf04  Firmware/V7_OPS_FirstBatch.elf
+6505966adb5fd23b4f6caedb124ac7c014929e7bc277fe42d28fa0fcf40ca8c4  Firmware/V7_OPS_Slow.hex
+447d93ab9167090ecc631ae37638f77dc3b4c6a3084311a6dea371df632a589f  Firmware/V7_OPS_Slow.elf
+
+GNU 额外启用 -Wall -Wextra 的编译日志摘要
+Toolchain arm-none-eabi-gcc (Arm GNU Toolchain 14.3.Rel1 (Build arm-14.174)) 14.3.1 20250623
+Building 69 source files based on uvprojx
+extra diagnostics: 55
+runmap_point Memory region         Used Size  Region Size  %age Used
+
+           FLASH:      105384 B       128 KB     80.40%
+
+             RAM:       41840 B       128 KB     31.92%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 105384 bytes thru 0x8019ba7
+runmap Memory region         Used Size  Region Size  %age Used
+
+           FLASH:      104280 B       128 KB     79.56%
+
+             RAM:       41840 B       128 KB     31.92%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 104280 bytes thru 0x8019757
+runmap_point_route Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       83804 B       128 KB     63.94%
+
+             RAM:       40792 B       128 KB     31.12%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 83804 bytes thru 0x801475b
+runmap_route Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       82684 B       128 KB     63.08%
+
+             RAM:       40792 B       128 KB     31.12%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 82684 bytes thru 0x80142fb
+ops_free Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       41176 B       128 KB     31.41%
+
+             RAM:       25912 B       128 KB     19.77%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 41176 bytes thru 0x800a0d7
+radar_bench Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       46148 B       128 KB     35.21%
+
+             RAM:       36016 B       128 KB     27.48%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 46148 bytes thru 0x800b443
+test2 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       70476 B       128 KB     53.77%
+
+             RAM:       33744 B       128 KB     25.74%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 70476 bytes thru 0x801134b
+test3 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       80092 B       128 KB     61.11%
+
+             RAM:       33872 B       128 KB     25.84%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 80092 bytes thru 0x80138db
+test4 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       81504 B       128 KB     62.18%
+
+             RAM:       34696 B       128 KB     26.47%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 81504 bytes thru 0x8013e5f
+test5 Memory region         Used Size  Region Size  %age Used
+
+           FLASH:       81008 B       128 KB     61.80%
+
+             RAM:       34680 B       128 KB     26.46%
+  PASS 98 vectors, 21 active handlers, ELF & HEX, 81008 bytes thru 0x8013c6f
+
+station702
+PASS E105/R24 pose, reserved cell only, retained updates and normal guard outside work
+PASS forward/reverse, left/right, single 180, interrupted pivot, 15 mid-lane stops
+during stage 9 PnP (-4.9274797439575195, -899.4097290039062, 4.228524865151643) depart (7.08912992477417, -822.9852294921875, 0.573698103427887) counts Counter({4: 204})
+queued stage 9 PnP (-4.9274797439575195, -899.4097290039062, 4.228524865151643) depart (7.08912992477417, -822.9096069335938, 0.573698103427887) counts Counter({4: 197})
+stuck stage 118 PnP (-4.9274797439575195, -899.4097290039062, 4.228524865151643) depart None counts Counter({4: 101})
+lost stage 118 PnP (-4.9274797439575195, -899.4097290039062, 4.228524865151643) depart None counts Counter({4: 1})
+PASS queued and mid-return reports, real stop coordinates, stale/stalled stops, no repeated transfers
+launch trigger (7929, 1004.9866323158258, 1009.4853000358011, 90.0) repaired from [(9094, 960.9586181640625, 961.0545043945312, 90.0)] stage 9 R 6
+pivot trigger (13674, 960.707297672524, 874.6002828168859, 110.39182271943933) repaired from [(13924, 960.707275390625, 874.6002807617188, 112.20211791992188)] stage 9 R 6
+lane trigger (29184, 26.866708974050624, 386.4911017651434, 269.8886485465121) repaired from [(29434, 26.866710662841797, 372.7563781738281, 269.8886413574219)] stage 9 R 6
+PASS dynamic inputs at launch, during a pivot and mid-lane; no task replay
+PASS 588 measured starts on four map layouts, stages 2 to 6, nominal/+16/-13 mm
+PASS newly blocked retreat, brake on second post, E118 R19, no repeated job
+
+feedback702
+UART5 release frames 32 [b'page0.t0.txt="CAL Q-46095 C45972"', b'page0.t1.txt="X1035 Y1043 H900"']
+UART5 release frames 48 [b'page0.t0.txt="TX? Q-46095 C45972"', b'page0.t1.txt="X1035 Y1043 H900"']
+four positions + gyro 0 50.0 0.0 oversize sample rejected
+four positions + gyro 90 -0.0 50.0 oversize sample rejected
+four positions + gyro 180 -50.0 -0.0 oversize sample rejected
+four positions + gyro 270 0.0 -50.0 oversize sample rejected
+sim DMA lost 466 [434, 105, 37] True True
+sim DMA tail 466 [434, 105, 37] True True
+sim DMA id 466 [434, 105, 37] True True
+sim DMA slip 466 [466, 113, 8] True True
+integer wheel rpm 0 -1 frames, differential, min along mm/s 463 463 6.28 errors (3.88, 0.21)
+integer wheel rpm 0 1 frames, differential, min along mm/s 465 465 6.28 errors (3.9, 0.2)
+integer wheel rpm 90 -1 frames, differential, min along mm/s 463 463 6.28 errors (3.88, 0.21)
+integer wheel rpm 90 1 frames, differential, min along mm/s 465 465 6.28 errors (3.9, 0.2)
+integer wheel rpm 180 -1 frames, differential, min along mm/s 465 465 6.28 errors (3.9, 0.2)
+integer wheel rpm 180 1 frames, differential, min along mm/s 463 463 6.28 errors (3.88, 0.21)
+integer wheel rpm 270 -1 frames, differential, min along mm/s 465 465 6.28 errors (3.9, 0.2)
+integer wheel rpm 270 1 frames, differential, min along mm/s 463 463 6.28 errors (3.88, 0.21)
+travel fault 1 2 [1, 3] 2510
+travel fault 2 0 [] 10
+travel fault 3 2 [1, 3] 2510
+line 0 -1 control suppressed vs on, abs mm/deg (61.05, 1.73) (3.86, 0.21) wheel rpm 260.0 velocity trim 73.9
+line 0 1 control suppressed vs on, abs mm/deg (150.27, 5.75) (3.87, 0.21) wheel rpm 260.0 velocity trim 79.6
+line 90 -1 control suppressed vs on, abs mm/deg (61.05, 1.73) (3.86, 0.21) wheel rpm 260.0 velocity trim 73.9
+line 90 1 control suppressed vs on, abs mm/deg (150.27, 5.75) (3.87, 0.21) wheel rpm 260.0 velocity trim 79.6
+line 180 -1 control suppressed vs on, abs mm/deg (150.27, 5.75) (3.87, 0.21) wheel rpm 260.0 velocity trim 79.6
+line 180 1 control suppressed vs on, abs mm/deg (61.05, 1.73) (3.86, 0.21) wheel rpm 260.0 velocity trim 73.9
+line 270 -1 control suppressed vs on, abs mm/deg (150.27, 5.75) (3.87, 0.21) wheel rpm 260.0 velocity trim 79.6
+line 270 1 control suppressed vs on, abs mm/deg (61.05, 1.73) (3.86, 0.21) wheel rpm 260.0 velocity trim 73.9
+PASS upper tray travel pose, no grip on transfer, original station entry
+
+workfix702
+table synthetic XYZ -15.0 12.0 390.0 measured (np.float64(-14.51), np.float64(11.09), np.float64(389.04))
+table synthetic XYZ 8.0 -6.0 345.0 measured (np.float64(7.93), np.float64(-6.81), np.float64(344.24))
+PASS solvePnP platter, no rim / wrong dimensions, isolated 0x13 frame
+S3 good 122.0 876.0 1
+S3 jump 133.0 869.0 4
+S3 yaw 133.0 869.0 3
+S3 old 133.0 869.0 2
+S3 gap 133.0 869.0 2
+S3 scatter 133.0 869.0 2
+S3 lost 133.0 869.0 2
+S4 wheel 1.12 correction (-5.296852111816406, 1.4124755859375) residual (-0.0043323516845532595, -0.04600830078125462)
+PASS independent stationary observations, position and yaw, rejection and bounded timeouts
+
+protocol
+[UART] 视觉程序就绪，等待 STM32 指令
+      [UART] 发送任务码帧: 452321254312 (共16字节)
+PASS heartbeat, QR format, checksum rejection, non-default task, duplicate QR frames do not stop the chassis after scan.
+PASS isolated STM32 + Maix platter packets, duplicate and R2 reject
+PASS Maix <-> ARM: S3 and S4/S5 PnP 20/28 bytes, missing side edges, new token, old/expired/duplicate/corrupt rejected.
+
+endpoint702
+runmap_point single launch 960.7572501716027 876.6912076475223
+runmap_point +/-4 degree noise samples 239 translations 16 turns 12 recovery count 0
+runmap_point_route single launch 960.7572501716027 876.6912076475223
+runmap_point_route +/-4 degree noise samples 578 translations 16 turns 12 recovery count 0
+PASS bounded line control, continuous, same-sign progress on every axial leg
+12 blocked on raw approach (-0.055458720535002407, -234.19063748379776) retreat [(-0.05545301362872124, -480.0)] stage 9
+PASS station approach interrupted by new post, retrace to 11 and replan
+
+point702
+PASS direct turn or straight from measured pose, no return to centre
+PASS all 300 zone pairs. Connected 299 blocked 1
+runmap_point (3, 7) stage 9 steps 29 body vs wall/field (diagnostic, mm) 22.85 4.85
+runmap_point_route (3, 7) stage 9 steps 29 body vs wall/field (diagnostic, mm) 22.87 4.95
+runmap_point (11, 17) stage 9 steps 19 body vs wall/field (diagnostic, mm) 29.72 4.85
+runmap_point (12, 3) stage 9 steps 30 body vs wall/field (diagnostic, mm) 29.7 4.85
+dynamic late stage 9 retrace [(960.7954247237517, 703.6974459212979, (960.79541015625, 960.0))]
+dynamic early stage 9 retrace []
+dynamic trapped stage 118 retrace [(960.7954247237517, 703.6974459212979, (960.79541015625, 960.0))]
+PASS point-mode controllers and live replanning, no physical motion
+
+gui
+ELF vs ARM CSV 30
+PASS profile switch and direct departure
+PASS 12/03 blind preview, early and late recovery, no unsafe export, station hover
+PASS clicks, rotation, blocked exits, three posts, all posts, filters, selection and export
+PASS three-post layouts Counter({True: 380, False: 75})
+
+ops_screen
+runmap_point ['P2 W3 mm', 'X1035 Y1043', 'X-820 Y48', 'OPS STALE', 'BACK Z12 P2', 'X960 Y708', 'RETRY1 R6', 'RETURN P4', 'X-3 Y-890', 'OPS STALE', 'STOP P4', 'E118 R6 D5']
+runmap_point_route ['P2 W3 mm', 'X1035 Y1043', 'X-820 Y48', 'OPS STALE', 'BACK Z12 P2', 'X960 Y708', 'RETRY1 R6', 'RETURN P4', 'X-3 Y-890', 'OPS STALE', 'STOP P4', 'E118 R6 D5']
+runmap ['P2 W3 mm', 'X1035 Y1043', 'X-820 Y48', 'OPS STALE', 'BACK Z12 P2', 'X960 Y708', 'RETRY1 R6', 'RETURN P4', 'X-3 Y-890', 'OPS STALE', 'STOP P4', 'E118 R6 D5']
+runmap_route ['P2 W3 mm', 'X1035 Y1043', 'X-820 Y48', 'OPS STALE', 'BACK Z12 P2', 'X960 Y708', 'RETRY1 R6', 'RETURN P4', 'X-3 Y-890', 'OPS STALE', 'STOP P4', 'E118 R6 D5']
+PASS live OPS, signs and rounding, duplicate suppression, stale, retrace, retry and fault priority
+
+edge702
+yaw 2 jitter 0 non-dock edge 32.93 wheel scale 1.0 stage 9 reason 0 detail 0 trims 1 min wall/edge 22.85 0.21
+yaw -1.8 jitter 0 non-dock edge 32.93 wheel scale 1.0 stage 9 reason 0 detail 0 trims 1 min wall/edge 22.85 0.68
+yaw 0.7 jitter 0 non-dock edge 32.93 wheel scale 1.0 stage 9 reason 0 detail 0 trims 1 min wall/edge 22.85 3.3
+yaw 0 jitter 0 non-dock edge 33.69 wheel scale 0.995 stage 9 reason 0 detail 0 trims 0 min wall/edge 13.53 5.0
+yaw -1.2 jitter 0 non-dock edge 32.73 wheel scale 1.005 stage 9 reason 0 detail 0 trims 1 min wall/edge 20.24 2.1
+yaw 0 jitter 0.2 non-dock edge 32.93 wheel scale 1.0 stage 9 reason 0 detail 0 trims 0 min wall/edge 22.85 4.85
+PASS field limit, 03+07 startup trim, simulated wheel scale
+OPS point yaw 2 wheel scale 1.0 stage 9 reason 0 home offset flag 0 last xyz (29, 1034.7496347118708, 1042.3742373622629, 809.8886513831122)
+OPS point yaw -2 wheel scale 1.0 stage 9 reason 0 home offset flag 0 last xyz (29, 1034.7551845816643, 1042.3742347717919, 809.8886499826206)
+OPS point yaw 0 wheel scale 0.995 stage 9 reason 0 home offset flag 0 last xyz (29, 1034.4459865694948, 1042.1208283645708, 809.8886507993248)
+OPS point yaw 0 wheel scale 1.005 stage 9 reason 0 home offset flag 0 last xyz (29, 1034.7440103898343, 1042.6203107335737, 809.8886507993248)
+PASS OPS point startup yaw and simulated wheel scale
+
+test_plan
+Disconnected 3 5
+ARM search across all 300 distinct zone pairs, including goal/permanent zones: Counter({'ok': 299, 'blocked': 1})
+PASS spin, projection, diagonal rejection, obstacle near zone boundary
+runmap (-1, -1) 15 W 20 stage 9 (20, 1034.750609807291, 1042.4765907190806, 449.8886478402544)
+min island / field / post mm 22.8 4.75 9999
+field outside dock 32.78
+runmap (11, 17) 15 W 20 stage 9 (20, 1034.747797380872, 1042.3740432309432, 449.8886478402544)
+min island / field / post mm 29.73 4.85 174.73
+field outside dock 95.43
+runmap (12, 3) 15 W 31 stage 9 (31, 1034.7549032394916, 1042.374206066609, 809.8886507993248)
+min island / field / post mm 29.7 4.85 162.87
+field outside dock 33.05
+runmap (12, 7) 15 W 20 stage 9 (20, 1034.747797380872, 1042.3740432309432, 449.8886478402544)
+min island / field / post mm 29.73 4.85 315.29
+field outside dock 95.43
+runmap (13, 21) 15 W 24 stage 9 (24, 1034.753455846427, 1042.28364769618, 809.8886454605747)
+min island / field / post mm 22.82 4.94 229.88
+field outside dock 32.77
+runmap (3, 7) 15 W 30 stage 9 (30, 1034.7496360699945, 1042.374225697139, 809.8886507993248)
+min island / field / post mm 22.85 4.85 162.87
+field outside dock 32.93
+runmap None 0 W 30 stage 9 (30, 1034.3096184073538, 1041.1054537656937, 809.8809557507876)
+min island / field / post mm 23.17 5.0 163.17
+field outside dock 33.37
+runmap_route None 0 W 30 stage 9 (30, 1034.3109857862444, 1040.6400211958976, 809.8802075318249)
+min island / field / post mm 23.08 5.0 163.67
+field outside dock 33.18
+runmap None 15 W 30 stage 9 (30, 1034.7496360699945, 1042.374225697139, 809.8886507993248)
+min island / field / post mm 22.85 4.85 162.87
+field outside dock 32.93
+runmap_route None 15 W 30 stage 9 (30, 1034.4980959207892, 1042.278893762485, 809.8899115046888)
+min island / field / post mm 22.82 4.95 162.57
+field outside dock 33.04
+runmap None 30 W 30 stage 9 (30, 1034.9792559555037, 1044.0472261383654, 809.9012152249878)
+min island / field / post mm 21.38 3.21 161.3
+field outside dock 31.04
+runmap_route None 30 W 30 stage 9 (30, 1034.9426271938346, 1044.4783787254357, 809.9002727973515)
+min island / field / post mm 21.09 2.78 161.3
+field outside dock 31.21
+runmap None 15 W 30 stage 9 (30, 1034.7518037612986, 1042.3742250735052, 809.8886507993248)
+min island / field / post mm 22.85 4.85 162.87
+field outside dock 32.93
+PASS planner, full batch and bounded navigation retry
+
+recovery702
+PASS immutable posts, live escape guard, merged leg, blocked predecessor and clearance rejects
+contact 15 runmap stage 118 trigger (960.2877520403501, 663.8232772676554, 627) retrace [] plans 2
+second 15 runmap stage 9 trigger (960.2877543753165, 717.2410812209044, 612) retrace [(960.2877540121685, 708.9332204850411, (960.2877807617188, 875.0))] plans 7
+trapped 15 runmap stage 118 trigger (960.2877543753165, 717.2410812209044, 612) retrace [(960.2877540121685, 708.9332204850411, (960.2877807617188, 875.0))] plans 3
+early 15 runmap stage 9 trigger (960.2877595005307, 834.4923087515283, 565) retrace [] plans 6
+bay 15 runmap stage 9 trigger (1019.7993995105044, 875.0442332172388, 292) retrace [] plans 6
+late 15 runmap stage 9 trigger (960.2877543753165, 717.2410812209044, 612) retrace [(960.2877540121685, 708.9332204850411, (960.2877807617188, 875.0))] plans 7
+late 30 runmap stage 9 trigger (960.0005731180202, 715.1883187662659, 610) retrace [(960.0005723214598, 696.965983643347, (960.0005493164062, 873.3196411132812))] plans 7
+late 15 runmap_route stage 9 trigger (960.2877543954996, 717.7028228273242, 622) retrace [(960.2877541640892, 712.4087655074451, (960.2877807617188, 875.0))] plans 7
+PASS X axis return after QR (717.4225410478407, 874.6451471728041)
+PASS late and ahead obstacles, safe stop and no replay
+
+accept702
+changed 1 9 6 1 3 2
+
+stations_test
+OK
+
+home_wire
+PASS USART3 polling, stale, missing and malformed replies, latched home, screen.
+
+home_timing
+PASS no lost first trigger in synthetic busy-window tests.
+
+clawtests
+PASS all five firmware images: USART6 TX only at 115200, no RX or servo read. No 80 command in tests 2/3.
+
+checks
+PASS independent S5 base/push jams and loss of feedback: no lowering, all axes stopped.
+
+extra
+passed 27 of 27
+
+speed_trial
+PASS: separate tray and ring rpm, push, lift up/down commands all follow test header in S3/S4/S5. Original unchanged.
+
+qrtests
+PASS actual ARM NavTask: scan motor command -> valid code -> release to navigation, zero calls to Motor_Stop. 4 duplicates ignored.
+
+test_radar
+PASS two independent default-ID links, v6 HELLO, ACK/state/zone, CRC, overflow, matching windows, OPS transform, motion rejection, blind retention, reconnect and MCU replan [(0.0, 0.0), (-480.5, 2.1003321307944134e-05)]
+
+v614
+PASS P3 pre-grab yaw, P6 forward transit, two-frame-group R2 fixes, bounded retry and fallback.
+
+ring_screen
+PASS ring status formatting.

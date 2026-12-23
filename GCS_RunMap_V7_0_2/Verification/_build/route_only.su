@@ -1,0 +1,13 @@
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\gcs\Application\Src\app_chassis_task.c:187:13:boot_abort	8	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\gcs\Application\Src\app_chassis_task.c:255:13:nav_snapshot	48	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\gcs\Application\Src\app_chassis_task.c:206:13:record_arrival	48	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\gcs\Application\Src\app_chassis_task.c:220:16:route_reacquire	56	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\gcs\Application\Src\app_chassis_task.c:381:13:plan_from_ops	40	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\gcs\Application\Src\app_chassis_task.c:274:16:route_motion	104	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\gcs\Application\Src\app_chassis_task.c:401:16:recover_leg	72	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\gcs\Application\Src\app_chassis_task.c:1886:13:format_home_ack	0	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\gcs\Application\Src\app_chassis_task.c:1896:13:format_ops_line.constprop	32	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\gcs\Application\Src\app_chassis_task.c:504:6:APP_PoseTask	32	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\gcs\Application\Src\app_chassis_task.c:1621:6:APP_MapTask	128	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\gcs\Application\Src\app_chassis_task.c:1911:6:APP_NavTask	360	static
+C:\Users\HP\Desktop\工创赛\GCS_RunMap_V7_0_2\gcs\Application\Src\app_chassis_task.c:2337:6:APP_TowerTask	32	static

@@ -1,5 +1,0 @@
-ELF vs ARM CSV 30
-PASS profile switch and direct departure
-PASS 12/03 blind preview, early and late recovery, no unsafe export, station hover
-PASS clicks, rotation, blocked exits, three posts, all posts, filters, selection and export
-PASS three-post layouts Counter({True: 380, False: 75})

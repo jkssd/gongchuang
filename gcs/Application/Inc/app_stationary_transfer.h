@@ -28,10 +28,11 @@ extern volatile uint8_t app_dbg_transfer_ring_reply;
 /* The caller owns the vision and tower UARTs, with the chassis parked. */
 uint8_t APP_StationaryTransfer_Run(const uint8_t colors[3], const uint8_t rings[3],
                                   uint8_t retrieve);
-void APP_StationaryTransfer_VerifyTop(void);
-void APP_StationaryTransfer_PrepareTray(uint8_t ring);
+uint8_t APP_StationaryTransfer_VerifyTop(void);
+uint8_t APP_StationaryTransfer_PrepareTray(uint8_t ring);
 /* Both stations place three pieces. Only processing returns them to the tray. */
 uint8_t APP_StationaryTransfer_RunFixed(const uint8_t colors[3], const uint8_t rings[3],
-                                       uint8_t retrieve);
+                                       uint8_t retrieve, const uint8_t stack_dest[3],
+                                       uint8_t travel_next);
 
 #endif

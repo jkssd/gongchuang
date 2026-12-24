@@ -61,6 +61,7 @@ uint8_t goto_xy_back_wait(void);
 uint8_t goto_xy_back_failed(void);
 
 /* 视觉和网格导航共用的车体速度控制。 */
+void base_track_control(float vx, float vy); // 跟料已按实际时间限制加减速
 void base_control(float vx, float vy, float omega);  // 前向/左向 mm/s + 自转 rad/s
 
 #endif

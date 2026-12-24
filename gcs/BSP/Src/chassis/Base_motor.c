@@ -3,17 +3,24 @@
 #include "math.h"
 #include "bsp_imu.h"
 #include "ops.h"
+#include "v7_nav.h"
+#include "v7_config.h"
+#include "v7_lidar.h"
 #include "usart.h"
 #include <string.h>
 
 uint8_t v6_slow_route, v61_transit;
+volatile unsigned v7_drive_axis;
+volatile float v7_corner_radius;
+volatile uint32_t v7_bend_count, v7_bend_interrupted;
+volatile int v7_bend_last_zone=-1;
 float v7_track_offset;
 volatile uint8_t v613_nav_reason;
 static void back_motion_poll(void);
 static void back_motion_cancel(void);
 
 static const float    pi               = 3.1415926f;
-static const float    wheel_perim      = 251.327408f;  // 轮子周长
+static const float    wheel_perim      = V7_WHEEL_MM;  // 轮子周长
 static const float    wheel_base       = 176.7f;       // 麦轮旋转混控系数mm=(轴距+轮距)/2=(238.4+115)/2
 const uint8_t         motor_addr[4]    = { 2,1,3,4 };  // 电机地址(实测)：左前2 右前1 左后3 右后4 = 槽位FL FR RL RR
 
@@ -66,6 +73,12 @@ static void ramp_wheels(float wheel[4], const float last[4])
 //------------------------------------------------------------------------------------------------------------------
 static void car_vel_out(float vx, float vy, float wr, uint8_t ramp, uint8_t acc)
 {
+#if V7_OPS_CALIBRATION
+    return;
+#endif
+    /* Only a commanded bay diagonal may use the left/right rollers.
+       Pure fore/aft and rolling turns always mix as left/right pairs. */
+    if (v61_transit && v7_drive_axis!=V7_LAUNCH) vy=0.f;
     float r = wr * wheel_base;
     float wheel[4] = {vx - vy - r, vx + vy + r, vx + vy - r, vx - vy + r};
     if (ramp)
@@ -220,6 +233,9 @@ void Motor_Stop(void)
 //------------------------------------------------------------------------------------------------------------------
 uint8_t Motor_Enable(void)
 {
+#if V7_OPS_CALIBRATION
+    return 0U;
+#endif
     Motor_Stop(); // 清旧运动命令，并等待/终止UART5之前的DMA发送
     if (!MotorUart_Lock(&huart5)) return 0U;
     mmcl_len = 0;
@@ -304,6 +320,9 @@ uint8_t Motor_Release(void)
 //------------------------------------------------------------------------------------------------------------------
 void Motor_SoftStop(void)
 {
+#if V7_OPS_CALIBRATION
+    return;
+#endif
     car_vel_last[0] = car_vel_last[1] = car_vel_last[2] = car_vel_last[3] = 0;   // 斜坡记账清零：滑停后下一段从0起坡
     mmcl_len = 0;
     for (int i = 0; i < 4; i++)
@@ -326,6 +345,7 @@ static float ang_norm(float e)
 }
 
 /* 陀螺仪基准及最新反馈。 */
+static float fused_heading,last_heading_offset;
 static float yaw_base = 0.0f;
 static float gyro_bias_dps = 0.0f;                // 上电静止采样得到的Z轴角速度零偏
 static float gyro_z = 0.0f;                      // 滤波后的Z轴角速度，rad/s
@@ -406,8 +426,6 @@ uint8_t is_yaw_ready(void)
 static float yaw_rel(void)
 {
     static float yaww = 0.0f;                       // 最近一次有效读数（限频/失败时原样返回它）
-    static float fused_heading;
-    static float last_heading_offset;
     static uint32_t last_poll = 0;                  // 上次真正读陀螺仪的时刻
     static uint8_t polled = 0;                      // 是否已读过至少一次（首次调用不限频）
     uint32_t now = HAL_GetTick();
@@ -589,7 +607,7 @@ volatile int32_t  base_dbg_vx      = 0;
 volatile int32_t  base_dbg_vy      = 0;
 volatile int32_t  base_dbg_w       = 0;
 
-void base_control(float vx, float vy, float w)
+static void base_velocity(float vx, float vy, float w, uint8_t ramp)
 {
     static uint8_t blocked = 0;
     base_dbg_calls++;
@@ -598,7 +616,7 @@ void base_control(float vx, float vy, float w)
     base_dbg_vx = (int32_t)vx;
     base_dbg_vy = (int32_t)vy;
     base_dbg_w  = (int32_t)(w * 1000.0f);
-    car_vel_out(vx, vy, w, 1, drive_acc);
+    car_vel_out(vx, vy, w, ramp, drive_acc);
     return;                 /* 跳过 yaw/陀螺仪就绪检查 */
 #endif
     base_pose_poll();
@@ -623,13 +641,24 @@ void base_control(float vx, float vy, float w)
     base_dbg_vx = (int32_t)vx;
     base_dbg_vy = (int32_t)vy;
     base_dbg_w  = (int32_t)(w * 1000.0f);
-    car_vel_out(vx, vy, w, 1, drive_acc);
+    car_vel_out(vx, vy, w, ramp, drive_acc);
+}
+
+void base_control(float vx, float vy, float w)
+{
+    base_velocity(vx, vy, w, 1U);
+}
+
+void base_track_control(float vx, float vy)
+{
+    /* RawTrack limits both axes by elapsed time, including deceleration. */
+    base_velocity(vx, vy, 0.0f, 0U);
 }
 
 // ==================== 原地自转：与直行、漂移参数分开 ====================
 #define TURN_KP        7.0f    // 角度P：角差转为弧度后乘它，得到转速rad/s
 #define TURN_KD        0.40f   // 收转阻尼：减去KD×实测角速度；设0就是纯P
-#define TURN_WMAX      2.5f   // 最大转速rad/s，与直行、漂移参数独立
+#define TURN_WMAX      V7_TURN_RAD_S   // 最大转速rad/s，与直行、漂移参数独立
 #define TURN_DEG       2.0f    // 角差不超过2度就急停返回
 #define TURN_TIMEOUT_MS 6000U // 最多转6秒；反馈失效或超时也会急停
 
@@ -650,10 +679,17 @@ uint8_t turn_to_head(float target)
         return 0;
     }
     target = ang_norm(target);
-    const float spin_limit = v6_slow_route ? 1.25f : TURN_WMAX;
+    const float spin_limit = v6_slow_route ? V7_SLOW_RAD_S : TURN_WMAX;
+    const int corner=v7_zone(ops_x,ops_y);
+    int rolling=0;
     uint32_t t0 = HAL_GetTick();
     uint8_t ok = 0;
     float head = head_deg, err = 0.0f, gyro = 0.0f;
+    /* Measure rotation relative to the actual start, including wrap at
+       +/-180. A drift correction applied on the last leg is common to both. */
+    float start=v61_transit ? head0+yaw_rel() : 0.f;
+    float request=ang_norm(target-start);
+    const int trim=v61_transit && fabsf(request)<=5.f;
 
     // 2. 反复读航向、算角差；每拍等待期间也会更新陀螺仪和定位。
     while (HAL_GetTick() - t0 < TURN_TIMEOUT_MS)
@@ -665,28 +701,39 @@ uint8_t turn_to_head(float target)
             v613_nav_reason = NAV_GYRO;
             break;
         }
-        err = ang_norm(target - head); // 最短方向：270度到0度是左转90度
-
-        // 3. 进角度范围就结束；不再停下来等待、超差补转、反复启停。
-        if (fabsf(err) <= (v61_transit ? 0.4f : TURN_DEG))
+        if (v61_transit && (v7_changed() || !ops_pose_fresh())) {
+            v613_nav_reason=v7_changed()?NAV_INVALID:NAV_STALE;
+            break;
+        }
+        float turned=ang_norm(head-start);
+        err=v61_transit ? ang_norm(request-turned) : ang_norm(target-head);
+        if (fabsf(err)<=(v61_transit ? (trim?.20f:.50f) : TURN_DEG))
         {
-            ok = 1;
+            ok=1;
             break;
         }
 
-        // 4. 一个连续的角度PD环：P往目标转，D抑制转动惯性，输出做限幅。
-        float w = TURN_KP * err * pi / 180.0f - TURN_KD * gyro;
-        if (w > spin_limit)
-        {
-            w = spin_limit;
-        }
-        if (w < -spin_limit)
-        {
-            w = -spin_limit;
-        }
+        /* The mixer converts angular velocity to opposite wheel speeds.
+           The route task checks the settled IMU angle before requesting
+           any low-rate trim. Station turns retain their original profile. */
+        float w=TURN_KP*err*pi/180.f-TURN_KD*gyro;
+        float limit=trim?fminf(.55f,spin_limit):spin_limit;
+        w=fmaxf(-limit,fminf(limit,w));
 
-        // 5. 只发自转，不追XY、不叠加平移斜坡；沿用原四轮发送方式。
-        car_vel_out(0.0f, 0.0f, w, 0, drive_acc);
+        /* Roll only through a validated outer elbow. Loss of coverage
+           finishes this turn in place; no side velocity and no re-arming. */
+        if (v7_corner_radius!=0.f) {
+            if (!v61_transit || v7_zone(ops_x,ops_y)!=corner ||
+                !v7_lidar_corner_clear(v7_corner_radius,0,HAL_GetTick())) {
+                v7_corner_radius=0.f;
+                if (rolling) ++v7_bend_interrupted;
+            } else if (!rolling && w!=0.f) {
+                rolling=1;
+                v7_bend_last_zone=corner;
+                ++v7_bend_count;
+            }
+        }
+        car_vel_out(v7_corner_radius*fabsf(w),0.f,w,0,drive_acc);
     }
 
     // 6. 到角度、超时、反馈失效都从这里急停；记账保留最后实测角度。
@@ -709,8 +756,8 @@ uint8_t turn_to_head(float target)
 #define GOTO_KPW        8.0f  // 角度P：角差rad转换为旋转命令rad/s
 #define GOTO_KDW        0.20f // 小幅实测角速度阻尼；设0即纯P，角差5~30度时逐渐减弱
 #define GOTO_VMAX       320   // 沿线速度上限RPM
-#define GOTO_ACC        320   // 软件加速度RPM/s
-#define GOTO_DEC        320   // 距离减速模型参数RPM/s，必须大于0
+#define GOTO_ACC        V7_RAMP_RPM_S   // 软件加速度RPM/s
+#define GOTO_DEC        V7_RAMP_RPM_S   // 距离减速模型参数RPM/s，必须大于0
 #define GOTO_WMAX       6.0f  // 旋转命令上限rad/s
 #define GOTO_END_V      30    // 到终点线前的沿线末速RPM
 #define GOTO_STOP_MM    2.0f  // 沿行驶方向剩余不超过此距离mm就急停
@@ -786,6 +833,79 @@ static float turn_speed_step(float speed, float target, float dt)
     return speed + change;
 }
 
+/* The wheel centre follows a fixed map line. u is the signed direction
+   of travel (possibly reverse), n=(-uy,ux). Only the along-line profile
+   decides completion. PI and yaw feedback do not insert extra waypoints. */
+typedef struct {float lateral,bias,yaw,rate;} TrackControl;
+volatile float v7_cross_mm,v7_yaw_deg,v7_correction_mm_s,v7_correction_rad_s;
+static float bound_sym(float v,float limit)
+{
+    return fmaxf(-limit,fminf(limit,v));
+}
+#include "v7_feedback.inc"
+static float soft_zero(float v,float d)
+{
+    return v-bound_sym(v,d);
+}
+static void track_output(TrackControl *r,float ux,float uy,float cross,float v,
+                         float target,float heading,float gyro,float dt,
+                         float speed_limit,float wheel_limit,uint8_t acc,float rem)
+{
+    dt=fminf(.020f,fmaxf(.001f,dt));
+    if (v7_drive_axis!=V7_LAUNCH) {
+        /* The cross product already carries the sign of travel, including
+           reverse. Steer differentially without commanding the rollers. */
+        float yaw=remainderf(target-heading,2.f*pi);
+        float preview=fminf(rem,75.f+.20f*v);
+        float dir=ux+uy;
+        float along=(v7_drive_axis==1?ops_x:ops_y)+dir*preview;
+        float line=v7_lane_reference(v7_track_offset,along);
+        cross+=(ux-uy)*(line-v7_track_offset);
+        float aim=bound_sym(atan2f(soft_zero(cross,.4f),38.f+.23f*v),.16f);
+        aim*=fminf(1.f,rem/115.f);
+        /* Anticipate the yaw swept while ramping the turn rate back to zero. */
+        float coast=r->rate*fabsf(r->rate)/6.f;
+        float demand=11.f*soft_zero(yaw+aim-coast,.0013f)-V7_YAW_KD*gyro;
+        float turn=bound_sym(demand,fminf(V7_YAW_MAX,.8f*v/wheel_base));
+        r->rate+=bound_sym(turn-r->rate,3.f*dt);
+        float f=copysignf(fminf(v,speed_limit),ux*cosf(target)+uy*sinf(target));
+        float peak=fabsf(f)+wheel_base*fabsf(r->rate);
+        float scale=fminf(1.f,wheel_limit/fmaxf(1.f,peak));
+        v7_cross_mm=cross;v7_yaw_deg=yaw*57.2957795f;
+        v7_correction_mm_s=0.f;v7_correction_rad_s=r->rate*scale;
+        car_vel_out(f*scale,0.f,r->rate*scale,0,acc);
+        return;
+    }
+    /* Keep the wrapped OPS heading, not the sign of the wheel speed,
+       as the reference for forward and reverse driving alike. */
+    float yaw=remainderf(target-heading,2.f*pi);
+    r->yaw+=dt/(.028f+dt)*remainderf(yaw-r->yaw,2.f*pi);
+    float e=soft_zero(cross,.8f);
+    float angle=soft_zero(r->yaw,.0026f);
+    if (fabsf(e)<25.f && v>80.f)
+        r->bias=bound_sym(r->bias+V7_TRACK_KI*e*dt,32.f);
+    float limit=fminf(V7_TRACK_MAX,.22f*v);
+    float lateral=bound_sym(V7_TRACK_KP*e+r->bias,limit);
+    r->lateral+=bound_sym(lateral-r->lateral,800.f*dt);
+    r->lateral=bound_sym(r->lateral,limit);
+    float turn=bound_sym(V7_YAW_KP*angle-V7_YAW_KD*soft_zero(gyro,.008f),
+                         fminf(V7_YAW_MAX,v*.8f/wheel_base));
+    r->rate+=bound_sym(turn-r->rate,3.f*dt);
+    /* Gradually reserve traction for correction rather than braking
+       to re-aim. Do not use integral action in the yaw loop. */
+    float severity=fmaxf(fabsf(e)/18.f,fabsf(angle)/.06f);
+    float along=v/fminf(2.5f,fmaxf(1.f,severity));
+    float vx=along*ux-r->lateral*uy,vy=along*uy+r->lateral*ux;
+    float a=target-r->yaw,c=cosf(a),s=sinf(a);
+    float f=c*vx+s*vy,l=-s*vx+c*vy;
+    float peak=fabsf(f)+fabsf(l)+wheel_base*fabsf(r->rate);
+    float scale=fminf(1.f,fminf(wheel_limit/fmaxf(1.f,peak),
+                               speed_limit/fmaxf(1.f,hypotf(f,l))));
+    v7_cross_mm=cross;v7_yaw_deg=yaw*57.2957795f;
+    v7_correction_mm_s=r->lateral*scale;v7_correction_rad_s=r->rate*scale;
+    car_vel_out(f*scale,l*scale,r->rate*scale,0,acc);
+}
+
 //-------------------------------------------------------------------------------------------------------------------
 //  @brief              使用测量轮定位导航，按参数执行转向和抓取预备
 //                      zhuan_r 为转向作用距离，identify_mm 为预备姿态距离，两者均可用 0 关闭对应行为。
@@ -838,9 +958,45 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
         thdeg = head0 + yaw_rel(); // 保持当前实际朝向，不是设置为360度
     }
     float qi_tou = head0 + yaw_rel();    // 漂移进入转向距离前锁出发朝向
+    /* A pose refresh between issuing and starting a leg can change
+       the idle axis. Keep that axis at the latest sample, within 3 mm.
+       Larger jumps and mixed-axis commands are rejected before motion. */
+    const int launch=v61_transit && v7_drive_axis==V7_LAUNCH;
+    const int card=(v61_transit && isfinite(thdeg))?((int)lroundf(remainderf(thdeg,360.f)/90.f)+4)%4:0;
+    TrackControl control={0};
+    VelocityLoop speed_loop={ops_x,ops_y,0,0,0,HAL_GetTick()};
+    if (launch && (v7_escaping || drift_on ||
+        !v7_launch_clear(card,ops_x,ops_y,tx,ty))) {
+        v7_leg_detail=2;
+        v613_nav_reason=NAV_INVALID;
+        Motor_Stop();
+        return 0;
+    }
+    if (v61_transit && !launch && !v7_escaping && v7_drive_axis) {
+        if (v7_drive_axis==2 && fabsf(tx-ops_x)<=3.f) tx=ops_x;
+        if (v7_drive_axis==1 && fabsf(ty-ops_y)<=3.f) ty=ops_y;
+        if (v7_drive_axis!=1U+(unsigned)(card&1) || (v7_drive_axis==2 ? tx!=ops_x : ty!=ops_y)) {
+            v7_leg_detail=5;
+            v613_nav_reason=NAV_INVALID;
+            Motor_Stop();
+            return 0;
+        }
+    }
+    if (launch) {
+        v7_trace_begin(ops_x,ops_y,tx,ty,card);
+    }
     float ux = tx - ops_x, uy = ty - ops_y;
+    if (v61_transit && (drift_on || (!launch && !v7_escaping && ((card&1)?ux!=0.f:uy!=0.f)))) {
+        v7_leg_detail=5;
+        v613_nav_reason=NAV_INVALID;
+        Motor_Stop();
+        return 0;
+    }
     float len = sqrtf(ux * ux + uy * uy);
-    uint8_t move = len > 15.0f;         // 小段对位/原地转向不套用终点线，避免提前退出
+    const int endpoint=v61_transit && !drift_on && !v7_escaping &&
+                       (v7_drive_axis==1 || v7_drive_axis==2 || launch);
+    if (endpoint) reset_wheels();
+    uint8_t move = len > 15.0f || (endpoint && len>0.f);         // 小段对位/原地转向不套用终点线，避免提前退出
     uint8_t drift = move && drift_on;
     // 根据实际模式选一组参数；小段和原地转向继续使用GOTO组。
     // kp、a、b、vmax、end转换为mm制供计算。
@@ -848,12 +1004,17 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
     const float kw = drift ? DRIFT_KPW : GOTO_KPW;
     const float kd = drift ? DRIFT_KDW : GOTO_KDW;
     float vmax = (drift ? DRIFT_VMAX : GOTO_VMAX) * mm_rpm;
-    if (v61_transit) vmax=fminf(vmax,260.f*mm_rpm);
-    if (v6_slow_route) vmax=fminf(vmax,100.f*mm_rpm);
+    if (v61_transit) vmax=fminf(vmax,V7_TRANSIT_RPM*mm_rpm);
+    if (v6_slow_route) vmax=fminf(vmax,V7_SLOW_RPM*mm_rpm);
+    if (v61_transit && v7_escaping) vmax=fminf(vmax,140.f);
+    const float cruise=vmax;
+    if (launch) vmax=fminf(cruise,V7_LAUNCH_SPEED);
     const float wmax = v6_slow_route ? 2.0f : (drift ? DRIFT_WMAX : GOTO_WMAX);
-    const float a = (drift ? DRIFT_ACC : GOTO_ACC) * mm_rpm;
-    const float b = (drift ? DRIFT_DEC : GOTO_DEC) * mm_rpm;
+    const int fast=endpoint && !launch && !v6_slow_route;
+    const float a = (drift ? DRIFT_ACC : fast ? GOTO_ACC : V7_LOCAL_RAMP) * mm_rpm;
+    const float b = (drift ? DRIFT_DEC : fast ? GOTO_DEC : V7_LOCAL_RAMP) * mm_rpm;
     float end = (drift ? DRIFT_END_V : GOTO_END_V) * mm_rpm;
+    if (v61_transit && (v7_escaping || launch)) end=fminf(end,35.f);
     const float stop_mm = drift ? DRIFT_STOP_MM : GOTO_STOP_MM;
     const float lag = drift ? DRIFT_LAG_S : GOTO_LAG_S;
 
@@ -905,6 +1066,13 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
     uint32_t last_progress=t0;
     best_rem=len;
     const uint32_t initial_epoch=ops_discontinuities();
+    /* MapTask supplies a signed approach distance only for a real elbow.
+       Select the tangent in the final part of the corner cell, never at
+       the beginning of a merged multi-cell straight. */
+    float cut=0.f;
+    int consider=endpoint && !launch && fabsf(zhuan_r)==V7_BEND_MM;
+    float sign_radius=copysignf(V7_BEND_MM,ux*cosf(thdeg*pi/180.f)+uy*sinf(thdeg*pi/180.f));
+    int side=zhuan_r>0.f?1:-1;
 
     // ==================== 2. 每拍梯形速度、横向P和角度PD ====================
     while (1)
@@ -922,12 +1090,16 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
             failed = 1;
             break;
         }
-        if (now - t0 >= GOTO_TIMEOUT_MS && !(v61_transit && move && !drift))
+        if (now - t0 >= (v61_transit?10000U:GOTO_TIMEOUT_MS))
         {
             v613_nav_reason = NAV_TIMEOUT;
             failed = 1;
             break;
         }
+#if V7_LIVE_RADAR
+        if (endpoint && move && v>0.f && ops_pose_fresh())
+            head+=fuse_live_posts(&speed_loop,now,t0);
+#endif
         float dx = tx - ops_x; // 场地X方向剩余误差mm
         float dy = ty - ops_y; // 场地Y方向剩余误差mm
         float h = ops_jiao;    // OPS当前场地航向rad，供sin/cos把场地分量转成车体分量
@@ -942,6 +1114,43 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
                  !isfinite(head) || !isfinite(gyro)) v613_nav_reason = NAV_INVALID;
         else if (!ops_pose_fresh()) v613_nav_reason = NAV_STALE;
         if (v613_nav_reason != NAV_OK) { failed=1U; break; }
+        if (v61_transit && !drift) {
+            if (move && !at_line) {
+                if (launch) v7_lidar_front(ux,uy,rem,now);
+                else {
+                    float c=cosf(h),s=sinf(h),dir=copysignf(1.f,ux*c+uy*s);
+                    v7_lidar_front(c*dir,s*dir,rem,now);
+                }
+            }
+            int changed=v7_changed();
+            int safe=!changed;
+            if (safe && v7_point_mode && endpoint) {
+                /* Continue the speed loop through normal tracking errors.
+                   Only a new hazard or invalid pose interrupts this leg. */
+                safe=v7_transit_point_ok(ops_x,ops_y,h) && (!launch || v7_zone(ops_x,ops_y)==4);
+            } else if (safe) {
+                float heading_error=remainderf(h*57.2957795f-(v7_escaping?thdeg:90.f*card),360.f);
+                safe=fabsf(heading_error)<=1.5f &&
+                     (v7_escaping ? v7_escape_clear(ops_x,ops_y,tx,ty,card,heading_error)
+                                  : v7_lane_clear(ops_x,ops_y,tx,ty,card,heading_error));
+                if (!safe && fabsf(heading_error)>1.5f) v7_leg_detail=1U;
+            }
+            if (!safe) {
+                if (!v7_leg_detail) v7_leg_detail=changed?0U:2U;
+                v613_nav_reason=NAV_INVALID; failed=1U; break;
+            }
+        }
+        /* A scan can finish between control ticks. Re-evaluate throughout
+           the approach window. Never start cutting late or after a veto. */
+        if (cut) {
+            if (!v7_lidar_corner_clear(sign_radius,side,now)) cut=0.f;
+        } else if (consider && rem<=110.f && rem>60.f &&
+                   v7_zone(ops_x,ops_y)==v7_zone(tx,ty) &&
+                   v7_lidar_corner_clear(sign_radius,side,now)) {
+            consider=0;
+            cut=V7_BEND_MM;
+        }
+        rem-=cut;
         if (move && !at_line && rem>stop_mm) {
             if (rem < best_rem-3.f) { best_rem=rem; last_progress=now; }
             else if (now-last_progress>=650U) { v613_nav_reason=NAV_NO_PROGRESS; failed=1U; break; }
@@ -1089,18 +1298,24 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
                 }
             }
 
+            if (endpoint) {
+                float cross=ux*dy-uy*dx;
+                if (v7_drive_axis==1) cross=ux*(v7_track_offset-ops_y);
+                if (v7_drive_axis==2) cross=-uy*(v7_track_offset-ops_x);
+                float speed=speed_control(&speed_loop,v,ux,uy,rem,now);
+                track_output(&control,ux,uy,cross,speed,thdeg*.01745329252f,h,gyro,
+                             t,vmax,cruise,motor_acc,rem);
+                wheel_service();
+                continue;
+            }
+
             // -dx*uy+dy*ux：剩余误差在“固定行驶方向左侧”的投影mm。
             // c是该方向的纠偏速度mm/s：正值表示目标在线的左侧，需要向左纠偏。
             // 长段kp仅决定横向纠偏，沿线速度由v、a、b、vmax、end决定，不用距离乘kp减速。
             float cross = -dx * uy + dy * ux;
-            /* Keep the planned axis. Feed the lateral residual inherited
-               from the previous leg into the existing mecanum controller. */
-            if (v61_transit) cross += (ux-uy)*v7_track_offset;
-            float c = kp * cross;
-            if (v61_transit) {
-                const float limit=fminf(85.f,0.12f*v);
-                c=fmaxf(-limit,fminf(limit,c));
-            }
+            /* Transit joins are explicit orthogonal legs. Never mix in a
+               perpendicular velocity during a straight translation. */
+            float c = v61_transit ? 0.f : kp * cross;
             float mx = v * ux - c * uy;         // 合成场地系速度
             float my = v * uy + c * ux;
             vx = mx * cosf(h) + my * sinf(h);   // 再转到车体系，补偿实际偏头
@@ -1256,9 +1471,8 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
         }
         else
         {
-            /* During transit only turn_to_head can request yaw.
-               Station visual alignment keeps its own heading controller. */
-            if (v61_transit) wr = 0.0f;
+            /* Short joins and checked escape moves use only forward/reverse. */
+            if (v61_transit) {vy=0.f;wr=0.f;}
             car_vel_out(vx, vy, wr, move == 0, motor_acc);
             stop_w = 0;
         }
@@ -1295,7 +1509,34 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
     }
     get_yaw_rel(); // 停止后刷新实际角度和OPS；不会把实测坐标强行改成目标坐标
 
-    base_pose_delay(drift ? 50 : 200);         // 漂移已确认稳定，只留50ms观察；普通导航仍等200ms
+    /* After a normal straight, finish the stop as soon as both measured
+       position and yaw are quiet. Keep the full observation on slow,
+       docking and recovery moves. Do not delay map changes. */
+    if (fast)
+    {
+        const uint32_t stopped = HAL_GetTick();
+        uint32_t quiet = stopped;
+        float x0 = ops_x, y0 = ops_y, h0 = ops_jiao;
+        while (HAL_GetTick() - stopped < 200U)
+        {
+            float gyro;
+            base_pose_delay(10U);
+            if (v7_changed()) v613_nav_reason=NAV_INVALID;
+            else if (ops_discontinuities()!=initial_epoch) v613_nav_reason=NAV_GAP;
+            else if (!ops_pose_fresh() || !isfinite(ops_x) || !isfinite(ops_y)) v613_nav_reason=NAV_STALE;
+            else if (!yaw_rate_cached(&gyro) || !isfinite(gyro) || !isfinite(ops_jiao)) v613_nav_reason=NAV_GYRO;
+            if (v613_nav_reason!=NAV_OK) return 0U;
+            const uint32_t now = HAL_GetTick();
+            if (hypotf(ops_x-x0,ops_y-y0) > .5f || fabsf(gyro) > .04f ||
+                fabsf(remainderf(ops_jiao-h0,6.283185307f)) > .00175f)
+            {
+                x0=ops_x; y0=ops_y; h0=ops_jiao;
+                quiet=now;
+            }
+            else if (now-quiet >= V7_SETTLE_MS) break;
+        }
+    }
+    else base_pose_delay(drift ? 50U : 200U);
     get_yaw_rel();
 
     // 只更新外部记账朝向head_deg到[0,360)；OPS坐标仍保留传感器的实际结果。
@@ -1312,8 +1553,6 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
 }
 
 // 动态抓取回位由定位轮询推进。
-#define BACK_VMAX       120.0f  // 回位速度上限（RPM）
-#define BACK_ACC       360.0f  // 回位加减速度（RPM/s）
 #define BACK_MOVING     1U
 #define BACK_SETTLING   2U
 #define BACK_DONE       3U
@@ -1432,9 +1671,9 @@ static void back_motion_step(void)
     const float kp = GOTO_KPXY * mm_rpm;
     const float kw = 3.0f;
     const float kd = 0.75f;
-    const float vmax = BACK_VMAX * mm_rpm;
+    const float vmax = V7_TRANSFER_BACK_RPM * mm_rpm;
     const float wmax = BACK_WMAX;
-    const float accel = BACK_ACC * mm_rpm;
+    const float accel = V7_TRANSFER_BACK_RPM_S * mm_rpm;
     const float end = 8.0f * mm_rpm;
 
     uint32_t now = HAL_GetTick();
@@ -1596,6 +1835,11 @@ static void back_motion_step(void)
     }
     /* Use the same drive mode as stage-three tracking. The software ramps
        already shape both translation and yaw. */
+    if (!ops_pose_fresh() || !v7_guard(ops_x,ops_y,h,vx,vy,wr,.18f)) {
+        base_dbg_back_reason=7U;
+        back_motion_finish(0);
+        return;
+    }
     car_vel_out(vx, vy, wr, 1U, drive_acc);
 
     // ---------- 2.5 小段/原地转向判断；正常平移已在本拍开头判断终点线 ----------

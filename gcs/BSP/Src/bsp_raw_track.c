@@ -3,6 +3,8 @@
 #include "bsp_claw.h"
 #include "Base_motor.h"
 #include "ops.h"
+#include "v7_nav.h"
+#include "v7_config.h"
 #include "tower_lite.h"     /* tower_qianhou_move / tower_qianhou_stow */
 #include "tower_axis.h"     /* 塔吊三轴完整控制（移植自原工程 zhuan_pan.c） */
 #include "tower_arm.h"      /* 塔吊业务动作（移植自原工程 tower_task.c） */
@@ -359,8 +361,6 @@ void RawTrack_LatestDelta(int16_t *dx, int16_t *dy)
 #define S3_COMMIT_LOST_MS   1200U
 #define S3_POSE_MS           200U
 #define S3_IMU_MS            350U
-#define S3_LIMIT_SPEED        40.0f
-#define S3_LATERAL_SPEED     130.0f
 #define S3_DEAD_PX             6.0f
 #define S3_GRAB_PX            30.0f
 #define S3_GRAB_RAW_PX        38.0f
@@ -371,7 +371,6 @@ void RawTrack_LatestDelta(int16_t *dx, int16_t *dy)
 #define S3_YAW_EXIT_RAD       0.0175f
 #define S3_LOST_FRAMES          5U
 #define S3_RETURN_TOL_MM        8.0f
-#define S3_RETURN_SPEED       100.0f
 /* The business angle -300 maps to +300 in the push driver's encoder. */
 #define S3_RETURN_PUSH_DEG     TL_QIANHOU_STOW_DEG
 
@@ -387,7 +386,6 @@ volatile uint8_t rtf_stage3_camera_ready;
 volatile uint8_t rtf_lift_failure_detail;
 volatile uint8_t rtf_stage3_search_active;
 extern volatile uint8_t tower_lift_fault;
-extern volatile uint8_t ttl_mmcl_tx_status;
 
 typedef struct {
     float x, y;
@@ -457,9 +455,9 @@ static float stage3_limit_speed(float encoder, float error_y)
     /* At a limit, transfer only the residual travel outside push range.
        Positive image Y is toward retraction, negative chassis forward. */
     if (encoder <= S3_ZERO_TOL_DEG && error_y < -S3_DEAD_PX)
-        return fminf(S3_LIMIT_SPEED, 0.8f * (-error_y - S3_DEAD_PX));
+        return fminf(V7_PICK_FORWARD_MM_S, 0.92f * (-error_y - S3_DEAD_PX));
     if (encoder >= TL_QIANHOU_STOW_DEG - S3_STOW_TOL_DEG && error_y > S3_DEAD_PX)
-        return -fminf(S3_LIMIT_SPEED, 0.8f * (error_y - S3_DEAD_PX));
+        return -fminf(V7_PICK_FORWARD_MM_S, 0.92f * (error_y - S3_DEAD_PX));
     return 0.0f;
 }
 
@@ -491,7 +489,9 @@ uint8_t RawTrack_Stage3Grab(uint8_t color, uint32_t timeout_ms, uint8_t dry_run)
     stage3_observation_t obs = {0};
     uint8_t lift_state = 0U; /* 0 tracking, 7 preview, 1 final descent, 6 closing */
     uint8_t moving = 0U, push_moving = 0U, correcting = 0U, capture_frames = 0U;
-    uint8_t limit_was_active = 0U;
+    float vf=0.f,vl=0.f;
+    uint32_t cmd_at=HAL_GetTick();
+    if (!timeout_ms || timeout_ms>20000U) timeout_ms=20000U;
     uint8_t target_visible = 0U, camera_valid = 0U, encoder_valid = 0U;
     uint8_t outside_frames = 0U, missing_frames = 0U;
     uint8_t returning = 0U, return_push_sent = 0U, return_base_done = 0U;
@@ -521,13 +521,19 @@ retry_capture:
         uint32_t now = HAL_GetTick();
         if (timeout_ms && now - started >= timeout_ms) { rtf_grab_abort_reason = 3U; break; }
         BSP_VISION_Poll();
+        if (now-started>2600U && now-last_frame>2200U && lift_state!=1U) {
+            rtf_grab_abort_reason=3U;break;
+        }
         if (now - requested >= 500U)
         {
             BSP_VISION_RequestStage3(color);
             requested = now;
             ++raw_track_dbg_retries;
         }
-        const uint8_t fresh = vision_stage3_new;
+        const uint8_t fresh = vision_stage3_new &&
+                              HAL_GetTick() - vision_stage3_capture_ms <= S3_FRAME_MS &&
+                              (!obs.count || (int32_t)(vision_stage3_capture_ms -
+                                              obs.sample[obs.count-1U].ms) > 0);
         vision_stage3_new = 0U;
         if (fresh)
         {
@@ -596,7 +602,7 @@ retry_capture:
             }
             if (arrived > 0)
             {
-                if (!dry_run && !claw_start_close())
+                if (!dry_run && !claw_start_close() && !claw_start_close())
                 {
                     rtf_grab_abort_reason = 5U; /* Local USART6 transmit failed. */
                     break;
@@ -606,7 +612,8 @@ retry_capture:
                 if (push_moving) tower_qianhou_stop();
                 push_moving = 0U;
                 base_pose_delay(400U);
-                const uint8_t ok = tower_grasp_recover_to_top();
+                const uint8_t ok = (!dry_run && CLAW_TX_ONLY) ?
+                    tower_grasp_raise_held() : tower_grasp_recover_to_top();
                 rtf_grab_stage = ok ? 3U : 5U;
                 if (!ok) rtf_grab_abort_reason = 1U;
                 BSP_VISION_Idle();
@@ -636,7 +643,7 @@ retry_capture:
 
         now = HAL_GetTick();
         float hwt_rate = 0.0f;
-        const uint8_t pose_valid = ops_is_ready() && get_yaw_rate(&hwt_rate);
+        const uint8_t pose_valid = ops_is_ready() && ops_pose_fresh() && get_yaw_rate(&hwt_rate);
         const float error = remainderf(heading - ops_jiao, 6.2831853f);
         rtf_stage3_yaw_error_cdeg = (int32_t)(error * 5729.578f);
         const uint8_t imu_ready = camera_valid && now - last_imu <= S3_IMU_MS;
@@ -657,10 +664,17 @@ retry_capture:
         rtf_vision_wait_state = !imu_ready ? 0U : !pose_valid ? 5U : correcting ? 4U :
                                 !frame_ready ? 1U : !position_ready ? 3U : 2U;
 
+        /* Coast down through a single blank frame. No stale grab votes. */
+        if (!frame_ready && moving==1U && !returning && !correcting &&
+            position_ready && pose_valid && imu_ready && now-last_target<105U &&
+            lift_state!=1U && v7_guard(get_x(),get_y(),ops_jiao,vf,vl,0,.20f)) {
+            capture_frames=0;vf*=.70f;vl*=.70f;
+            base_track_control(vf,vl);cmd_at=now;continue;
+        }
         if (!frame_ready || !position_ready || !pose_valid || !imu_ready || correcting)
         {
             capture_frames = 0U;
-            limit_was_active = 0U;
+            vf=vl=0.f;
             if (!frame_ready) obs.count = 0U;
             if (frame_ready && returning)
             {
@@ -691,17 +705,18 @@ retry_capture:
                 if (!return_base_done)
                 {
                     const float c = cosf(ops_jiao), s = sinf(ops_jiao);
-                    const float gain = fminf(2.2f, S3_RETURN_SPEED / distance);
-                    base_control(gain * (dx * c + dy * s), gain * (-dx * s + dy * c),
-                                 stage3_yaw_rate(error, hwt_rate, camera_rate));
+                    const float gain = fminf(2.2f, V7_PICK_SEARCH_MM_S / distance);
+                    float f=gain*(dx*c+dy*s),l=gain*(-dx*s+dy*c);
+                    float w=stage3_yaw_rate(error,hwt_rate,camera_rate);
+                    if (!v7_guard(get_x(),get_y(),ops_jiao,f,l,w,.2f)) {rtf_grab_abort_reason=4;break;}
+                    base_control(f,l,w);
                     moving = 1U;
                 }
                 else stage3_base_stop(&moving);
 
                 if (!return_push_sent)
                 {
-                    tower_qianhou_move(S3_RETURN_PUSH_DEG);
-                    return_push_sent = ttl_mmcl_tx_status == HAL_OK;
+                    return_push_sent = tower_track_push_position(S3_RETURN_PUSH_DEG);
                     push_moving = 1U;
                 }
                 push_goal = last_push_command = S3_RETURN_PUSH_DEG;
@@ -718,9 +733,10 @@ retry_capture:
             }
             if (frame_ready && correcting && pose_valid && imu_ready && lift_state != 1U)
             {
-                if (moving != 2U) stage3_base_stop(&moving);
+                /* Slew directly to attitude control. */
                 const float w = fabsf(error) < S3_YAW_EXIT_RAD && fabsf(hwt_rate) < 0.06f ?
                     0.0f : stage3_yaw_rate(error, hwt_rate, camera_rate);
+                if (!v7_guard(get_x(),get_y(),ops_jiao,0,0,w,.2f)) {rtf_grab_abort_reason=4;break;}
                 base_control(0.0f, 0.0f, w); moving = 2U;
                 raw_track_dbg_w = (int32_t)(1000.0f * w);
             }
@@ -745,17 +761,24 @@ retry_capture:
         const float ex = fabsf(obs.x) > S3_DEAD_PX ? obs.x : 0.0f;
         const float ey = fabsf(obs.y) > S3_DEAD_PX ? obs.y : 0.0f;
         const float limit_speed = stage3_limit_speed(push, ey);
-        const float lateral = clampf(-0.46f * ex, -S3_LATERAL_SPEED, S3_LATERAL_SPEED);
+        const float lateral = clampf(-1.30f * ex, -V7_PICK_LATERAL_MM_S, V7_PICK_LATERAL_MM_S);
         raw_track_dbg_vf = (int32_t)limit_speed;
         raw_track_dbg_vy = (int32_t)lateral;
         raw_track_dbg_w = 0;
         raw_track_dbg_ext_sat = fabsf(push) <= S3_ZERO_TOL_DEG ? 1U :
                                 fabsf(push - TL_QIANHOU_STOW_DEG) <= S3_STOW_TOL_DEG ? 2U : 0U;
-        if (moving == 2U || (limit_was_active && limit_speed == 0.0f))
-            stage3_base_stop(&moving);
-        limit_was_active = limit_speed != 0.0f;
-        base_control(lateral, -limit_speed, 0.0f);
-        moving = (lateral != 0.0f || limit_speed != 0.0f) ? 1U : moving;
+        /* Keep the original 8.33..60 ms envelope. At 600 mm/s² this
+           gives the original 5..36 mm/s change on each fresh image. */
+        const float dt_ms=clampf((float)(now-cmd_at),1000.f/120.f,60.f);
+        const float slew=V7_PICK_ACCEL_MM_S2*.001f*dt_ms;
+        cmd_at=now;
+        vf+=clampf(lateral-vf,-slew,slew);
+        vl+=clampf(-limit_speed-vl,-slew,slew);
+        if (!v7_guard(get_x(),get_y(),ops_jiao,vf,vl,0,.32f)) {
+            rtf_grab_abort_reason=4;break;
+        }
+        base_track_control(vf,vl);
+        moving=1U;
         if (ey != 0.0f)
             push_goal = clampf(push_goal + clampf(0.20f * ey, -7.6f, 7.6f),
                                0.0f, TL_QIANHOU_STOW_DEG);
@@ -763,7 +786,7 @@ retry_capture:
             push_goal = push;
         if (fabsf(push_goal - last_push_command) >= 0.4f)
         {
-            tower_qianhou_move(push_goal);
+            if (!tower_track_push_position(push_goal)) { rtf_grab_abort_reason=4U; break; }
             last_push_command = push_goal; push_moving = 1U;
             ++raw_track_dbg_ext_cmd;
         }
@@ -815,7 +838,8 @@ retry_capture:
         ++lift_retries;
         lift_state = rtf_grab_stage = 0U;
         obs.count = capture_frames = outside_frames = 0U;
-        target_visible = push_moving = encoder_valid = limit_was_active = 0U;
+        target_visible = push_moving = encoder_valid = 0U;
+        vf=vl=0.f;
         rtf_grab_abort_reason = 0U;
         base_pose_delay(100U);
         goto retry_capture;

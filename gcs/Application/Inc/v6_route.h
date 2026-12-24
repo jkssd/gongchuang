@@ -22,7 +22,7 @@
 
 typedef struct {
     float x, y, th, zhuan_r;
-    unsigned char drift, spin, dwell, phase, axis; /* 1 X, 2 Y, 0 spin */
+    unsigned char drift, spin, dwell, phase, axis; /* 1 X, 2 Y, 4 diagonal bay exit/entry only, 0 spin */
 } wp_t;
 
 #endif

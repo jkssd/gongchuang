@@ -1,6 +1,0 @@
-Model busy window 0 ms [(1215, '03f3ab01006b'), (1240, '01f3ab01006b'), (1265, '039a02006b'), (1292, '019a01006b')] []
-Model busy window 1 ms [(1215, '03f3ab01006b'), (1240, '01f3ab01006b'), (1265, '039a02006b'), (1292, '019a01006b')] []
-Model busy window 10 ms [(1215, '03f3ab01006b'), (1240, '01f3ab01006b'), (1265, '039a02006b'), (1292, '019a01006b')] []
-Model busy window 20 ms [(1215, '03f3ab01006b'), (1240, '01f3ab01006b'), (1265, '039a02006b'), (1292, '019a01006b')] []
-Model busy window 25 ms [(1215, '03f3ab01006b'), (1240, '01f3ab01006b'), (1265, '039a02006b'), (1292, '019a01006b')] []
-PASS no lost first trigger in synthetic busy-window tests.

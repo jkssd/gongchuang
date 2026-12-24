@@ -1,7 +1,0 @@
-runmap_point single launch 960.7572501716027 876.6912076475223
-runmap_point +/-4 degree noise samples 239 translations 16 turns 12 recovery count 0
-runmap_point_route single launch 960.7572501716027 876.6912076475223
-runmap_point_route +/-4 degree noise samples 578 translations 16 turns 12 recovery count 0
-PASS bounded line control, continuous, same-sign progress on every axial leg
-12 blocked on raw approach (-0.055458720535002407, -234.19063748379776) retreat [(-0.05545301362872124, -480.0)] stage 9
-PASS station approach interrupted by new post, retrace to 11 and replan

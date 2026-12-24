@@ -1,4 +1,0 @@
-..\BSP\Src\chassis\servo.c:26:6:servo_init	16	static
-..\BSP\Src\chassis\servo.c:38:9:servo_tray_index	8	static
-..\BSP\Src\chassis\servo.c:53:6:servo_zhuan_pan	8	static
-..\BSP\Src\chassis\servo.c:79:6:servo_zhua_zi	0	static

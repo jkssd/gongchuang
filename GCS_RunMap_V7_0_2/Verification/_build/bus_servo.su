@@ -1,9 +1,0 @@
-..\BSP\Src\chassis\bus_servo.c:30:13:bus_servo_delay	8	static
-..\BSP\Src\chassis\bus_servo.c:73:16:bus_servo_transmit.constprop	32	static
-..\BSP\Src\chassis\bus_servo.c:25:10:claw_bus_last_target	0	static
-..\BSP\Src\chassis\bus_servo.c:118:9:bus_servo_move	24	static
-..\BSP\Src\chassis\bus_servo.c:149:9:bus_servo_move_angle	0	static
-..\BSP\Src\chassis\bus_servo.c:171:9:bus_servo_load	16	static
-..\BSP\Src\chassis\bus_servo.c:192:9:bus_servo_read_pos	0	static
-..\BSP\Src\chassis\bus_servo.c:258:7:bus_servo_read_angle	0	static
-..\BSP\Src\chassis\bus_servo.c:274:6:claw_bus_init	8	static

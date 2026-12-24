@@ -1,5 +1,0 @@
-[b'page0.t0.txt="P4 POSE+R2"', b'page0.t1.txt="RETRY 000 WARN:22"']
-[b'page0.t0.txt="TRANSFER"', b'page0.t1.txt="N:3/3 XY REF"']
-[b'page0.t0.txt="TRANSFER"', b'page0.t1.txt="N:3/3 XY:-12,+7"']
-[b'page0.t0.txt="TRANSFER"', b'page0.t1.txt="N:3/3 LOCAL"']
-PASS ring status formatting.

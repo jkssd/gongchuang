@@ -194,6 +194,15 @@ static void ops_drop_window(float xin_jiao, uint32_t now)
     yaw_bad = 0;
 }
 
+/* The control task updates the map frame between odometry samples.
+   Preserve pending counts and the timestamp of the last real gyro sample. */
+void ops_map_shift(float dx,float dy,float da)
+{
+    ops_x+=dx;
+    ops_y+=dy;
+    jiu_jiao=ops_jiao=remainderf(ops_jiao+da,2.f*OPS_PI);
+}
+
 //-------------------------------------------------------------------------------------------------------------------
 //  @brief              按最新陀螺仪航向解算测量轮位移
 //  @return            1=接受本帧航向，0=未接受

@@ -22,6 +22,8 @@
 #include "stm32f4xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "usb_otg.h"
+#include "v7_config.h"
 #include "bsp_fault.h"
 #include "ops.h"
 /* USER CODE END Includes */
@@ -175,6 +177,7 @@ void DebugMon_Handler(void)
 /**
   * @brief This function handles DMA1 stream0 global interrupt.
   */
+#if !V7_USB_RADAR_BENCH
 void DMA1_Stream0_IRQHandler(void)
 {
   /* USER CODE BEGIN DMA1_Stream0_IRQn 0 */
@@ -279,6 +282,7 @@ void USART6_IRQHandler(void)
 {
   HAL_UART_IRQHandler(&huart6);
 }
+#endif
 
 /**
   * @brief This function handles TIM6 global interrupt, DAC1 and DAC2 underrun error interrupts.
@@ -297,6 +301,7 @@ void TIM6_DAC_IRQHandler(void)
 /**
   * @brief This function handles TIM7 global interrupt.
   */
+#if !V7_USB_RADAR_BENCH
 void TIM7_IRQHandler(void)
 {
   /* USER CODE BEGIN TIM7_IRQn 0 */
@@ -308,6 +313,12 @@ void TIM7_IRQHandler(void)
      与原工程一致，本中断内不做浮点解算，也不调用任�?FreeRTOS API�?*/
   ops_pos_tick();
   /* USER CODE END TIM7_IRQn 1 */
+}
+#endif
+
+void OTG_FS_IRQHandler(void)
+{
+  HAL_HCD_IRQHandler(&hhcd_USB_OTG_FS);
 }
 
 /* USER CODE BEGIN 1 */

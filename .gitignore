@@ -1,9 +1,0 @@
-/Verification/_build/
-__pycache__/
-*.py[cod]
-/gcs/MDK-ARM*/gcs/
-/gcs/MDK-ARM*/*.uvguix.*
-/gcs/MDK-ARM*/rebuild_keil.txt
-/gcs/MDK-ARM*/keil_download.txt
-/gcs/MDK-ARM*/*.log
-/gcs/MDK-ARM*/*.lst

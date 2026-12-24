@@ -14,8 +14,9 @@
 #define CLAW_TX_ONLY    1U      /* USART6 仅发送动作，夹爪按时序继续。 */
 
 /* 夹爪原始位置 0~1000。复位、预张、放料和各阶段合爪共用。 */
-#define CLAW_OPEN_POS   400U
-#define CLAW_CLOSE_POS  510U
+#define CLAW_OPEN_POS   450U
+#define CLAW_CLOSE_POS  570U
+#define CLAW_RELEASE_MS     160U  /* 100 ms 张爪命令，另留 60 ms 机械余量 */
 #define CLAW_S4_R2_POS      80U  /* 四、五阶段姿态和二号位联合校准，原始位置 0~1000 */
 #define CLAW_S4_R2_MOVE_MS  100U  /* 沿用正常张爪的动作时长 */
 #define CLAW_MOVE_MS    500     /* 开合动作时间ms：太小撞、太慢拖沓 */

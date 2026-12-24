@@ -58,14 +58,20 @@ void BSP_VISION_RequestRing2(void);
 /* 0x12: one image, bits 0..2 = measured slots. Signed 0.1 mm, right/down.
    For R2-only packets, the unused R1 pair may carry the line angle in
    0.1 degrees (right end lower is positive) and the measured center count.
-   0x18 appends 8 side-ring bytes. MapTask owns this mailbox in stages 4 and 5. */
+   0x18 appends 8 side-ring bytes. 0x1A/1B reserve bytes 14..17 of the
+   20-byte packet for the station action, current box count and two zeros. */
+enum { VIS_WAIT=0, VIS_RIGHT=1, VIS_LEFT=2, VIS_BACK=3, VIS_CENTER=4 };
+enum { PNP_LEGACY=0, PNP_EMPTY=1, PNP_LOADED=2 };
 typedef struct {
     uint32_t rx_ms;
     int16_t u10[3], v10[3];
     int16_t line_tenths;
     uint8_t mask, sequence, age_ms, line_count;
+    uint8_t action, boxes;
 } vision_pnp_t;
-void BSP_VISION_PnPBegin(void);
+void BSP_VISION_TableBegin(void);
+uint8_t BSP_VISION_TableRead(vision_pnp_t *out);
+void BSP_VISION_PnPBegin(uint8_t profile);
 uint8_t BSP_VISION_PnPRead(vision_pnp_t *out);
 void BSP_VISION_RequestRing(uint8_t ring);
 /* 放料对中：请求 MaixCAM 选最靠近手眼标定中心的圆环（不区分 circle1/2/3） */

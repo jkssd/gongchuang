@@ -1,5 +1,0 @@
-runmap_point ['P2 W3 mm', 'X1035 Y1043', 'X-820 Y48', 'OPS STALE', 'BACK Z12 P2', 'X960 Y708', 'RETRY1 R6', 'RETURN P4', 'X-3 Y-890', 'OPS STALE', 'STOP P4', 'E118 R6 D5']
-runmap_point_route ['P2 W3 mm', 'X1035 Y1043', 'X-820 Y48', 'OPS STALE', 'BACK Z12 P2', 'X960 Y708', 'RETRY1 R6', 'RETURN P4', 'X-3 Y-890', 'OPS STALE', 'STOP P4', 'E118 R6 D5']
-runmap ['P2 W3 mm', 'X1035 Y1043', 'X-820 Y48', 'OPS STALE', 'BACK Z12 P2', 'X960 Y708', 'RETRY1 R6', 'RETURN P4', 'X-3 Y-890', 'OPS STALE', 'STOP P4', 'E118 R6 D5']
-runmap_route ['P2 W3 mm', 'X1035 Y1043', 'X-820 Y48', 'OPS STALE', 'BACK Z12 P2', 'X960 Y708', 'RETRY1 R6', 'RETURN P4', 'X-3 Y-890', 'OPS STALE', 'STOP P4', 'E118 R6 D5']
-PASS live OPS, signs and rounding, duplicate suppression, stale, retrace, retry and fault priority

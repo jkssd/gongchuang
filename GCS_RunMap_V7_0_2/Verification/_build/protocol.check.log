@@ -1,5 +1,0 @@
-      [UART] 视觉程序就绪，等待 STM32 指令
-      [UART] 发送任务码帧: 452321254312 (共16字节)
-PASS heartbeat, QR format, checksum rejection, non-default task, duplicate QR frames do not stop the chassis after scan.
-PASS isolated STM32 + Maix platter packets, duplicate and R2 reject
-PASS Maix <-> ARM: S3 and S4/S5 PnP 20/28 bytes, missing side edges, new token, old/expired/duplicate/corrupt rejected.

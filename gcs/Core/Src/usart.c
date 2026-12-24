@@ -33,6 +33,12 @@ void MotorUart_Init(void)
   motor_uart5_lock = osMutexNew(&attr);
 }
 
+uint8_t MotorUart_TryWheel(void)
+{
+  return motor_uart5_lock && osKernelGetState()==osKernelRunning &&
+         osMutexAcquire(motor_uart5_lock,0U)==osOK;
+}
+
 uint8_t MotorUart_Lock(UART_HandleTypeDef *uart)
 {
   if (osKernelGetState() != osKernelRunning) return 1U;

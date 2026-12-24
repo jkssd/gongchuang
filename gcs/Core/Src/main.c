@@ -27,6 +27,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "v7_config.h"
+#include "usb_otg.h"
 #include "chassis/X_V2_TLL.h"
 #include "bsp_raw_track.h"
 #include "chassis/tower_axis.h"
@@ -90,6 +92,9 @@ int main(void)
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
+#if V7_USB_RADAR_BENCH
+  MX_USB_OTG_FS_HCD_Init();
+#else
 
   /* USER CODE END SysInit */
 
@@ -110,6 +115,7 @@ int main(void)
 
   /* ��ʼ�� MaixCAM �Ӿ����ڣ�ɨ��ش������� UART4 �жϽ��� */
   BSP_VISION_Init();
+#endif
 
   /* USER CODE END 2 */
 
@@ -157,7 +163,7 @@ void SystemClock_Config(void)
   RCC_OscInitStruct.PLL.PLLM = 4;
   RCC_OscInitStruct.PLL.PLLN = 168;
   RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
-  RCC_OscInitStruct.PLL.PLLQ = 4;
+  RCC_OscInitStruct.PLL.PLLQ = 7;
   if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
   {
     Error_Handler();

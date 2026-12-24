@@ -1,7 +1,0 @@
-PASS S3 actual commands: prelower, update, final moving grasp, direct drop, tray, recover [(1, 320, 200, 140.0), (1, 320, 200, 580.0), (1, 380, 200, 820.6), (0, 300, 200, 0.0), (1, 320, 200, 820.6), (0, 300, 200, 0.0), (1, 320, 200, 510.0), (0, 300, 200, 0.0)]
-PASS R2 anomaly: empty -> stopped before batch, recovery code 22
-PASS R2 anomaly: range -> stopped before batch, recovery code 24
-PASS R2 anomaly: jump -> stopped before batch, recovery code 25
-PASS R2 anomaly: loss -> stopped before batch, recovery code 21
-PASS R2 anomaly: stall -> stopped before batch, recovery code 26
-passed 27 of 27

@@ -28,6 +28,7 @@ extern "C" {
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 void MotorUart_Init(void);
+uint8_t MotorUart_TryWheel(void);
 uint8_t MotorUart_Lock(UART_HandleTypeDef *uart);
 void MotorUart_Unlock(UART_HandleTypeDef *uart);
 

@@ -1,8 +1,0 @@
-..\BSP\Src\bsp_hecal.c:132:16:hec_poll_arrived	16	static
-..\BSP\Src\bsp_hecal.c:254:16:gen_axis_tick.constprop	16	static
-..\BSP\Src\bsp_hecal.c:90:13:hec_send_report	56	static
-..\BSP\Src\bsp_hecal.c:370:6:BSP_HECAL_ReleaseAxes	8	static
-..\BSP\Src\bsp_hecal.c:431:6:BSP_HECAL_OnFrame	40	static
-..\BSP\Src\bsp_hecal.c:570:6:BSP_HECAL_Tick	32	static
-..\BSP\Src\bsp_hecal.c:671:6:BSP_HECAL_SetReady	0	static
-..\BSP\Src\bsp_hecal.c:676:9:BSP_HECAL_IsActive	0	static

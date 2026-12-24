@@ -1,4 +1,0 @@
-..\BSP\Src\chassis\map_contol.c:23:6:upd_pos_yaw	8	static
-..\BSP\Src\chassis\map_contol.c:58:9:is_arrived_at_current_block	8	static
-..\BSP\Src\chassis\map_contol.c:71:6:tick_navigation_control	8	static
-..\BSP\Src\chassis\map_contol.c:116:6:update_navigation_path	12	static

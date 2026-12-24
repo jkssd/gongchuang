@@ -33,17 +33,16 @@ void tower_lite_turn(float angle_deg);
 void tower_planar_wait_delay(uint32_t sent_at);
 uint8_t tower_qianhou_move_timed(float angle_deg);
 
-/* 三、四、五阶段塔吊常规速度（rpm）。只调去料盘的旋转速度时单改第二行。 */
-#define TL_VEL_DIZUO             80U           /* 1 号底座，料盘到 N 号位等 */
-#define TL_TRAY_RETURN_RPM       TL_VEL_DIZUO  /* 1 号底座，转向料盘，可单填 rpm */
-#define TL_VEL_QIANHOU           130U          /* 3 号平推，伸出和收回共用 */
-#define TL_VEL_SHENG             300U          /* 2 号升降，默认上行速度 */
-#define TL_LIFT_UP_RPM           TL_VEL_SHENG  /* 抬爪 */
-#define TL_LIFT_DOWN_RPM         320U          /* 下爪，重试和细调仍用原低速 */
-#define TL_PLANAR_ACCEL          100U          /* 旋转、平推组合指令加速度档位 */
+/* 只给开机、转场姿态和独立单轴接口使用。三至八阶段工作调速见 v7_config.h。 */
+#define TL_VEL_DIZUO             108U
+#define TL_EMPTY_BASE_RPM        120U
+#define TL_VEL_QIANHOU           150U
+#define TL_VEL_SHENG             300U
+#define TL_PLANAR_ACCEL          100U
 #define TL_DIZUO_CHILUN          2.5f
 #define TL_DIZUO_FEN             2.0f
 #define TL_S4_DROP_MOTOR_TOL_DEG 10.0f  /* 旋转电机轴角，非机构角 */
+#define TL_DROP_PUSH_TOL_DEG     8.0f
 #define TL_LIMIT_RPM(rpm, limit) ((rpm) > (limit) ? (limit) : (rpm))
 
 /* 前后轴转到指定角度(度)，非阻塞 */
@@ -75,7 +74,11 @@ float tower_lite_read_angle(void);
 #define TL_TRAY_BASE_MOTOR_DEG  410.0f
 #define TL_TRAY_PUSH_DEG        299.5f
 #define TL_TRAY_LIFT_DEG        510.0f
-#define TL_MOVING_GRASP_LIMIT_DEG (-650.0f) /* 预下降最深位置，最终夹取另用标定角。 */
+uint8_t tower_home_feedback_ok(void);
+/* 原料区跟踪与工位搬运各用自己的平推参数。 */
+uint8_t tower_transfer_push_position(float angle_deg);
+uint8_t tower_track_push_position(float angle_deg);
+#define TL_MOVING_GRASP_LIMIT_DEG (-500.0f) /* 预下降最深位置，最终夹取另用标定角。 */
 #define TL_FIXED_GRASP_TARGET_DEG (-820.6f)  /* 原料区动态抓取最终升降轴角度 */
 int32_t tower_qianhou_read_position(void);
 uint8_t tower_qianhou_wait_position(float angle_deg, uint32_t timeout_ms);
@@ -87,6 +90,10 @@ int8_t tower_grasp_lift_poll(void); /* -1 failed, 0 moving, 1 arrived */
 int8_t tower_grasp_final_lift_poll(void);
 void tower_grasp_lift_stop(void);
 uint8_t tower_grasp_recover_to_top(void);
+/* Permit simultaneous base/push travel only in the last 100 motor
+   degrees of a loaded ascent. No delay-based clearance estimate. */
+#define TL_HELD_TURN_COUNTS ((100L * 65536L) / 360L)
+uint8_t tower_grasp_raise_held(void);
 /* Move to the lift angle shown on the manual measurement screen. */
 uint8_t tower_lift_move_calibrated(float degrees);
 /* Service a caller while waiting for the calibrated lift to settle. */
@@ -103,6 +110,7 @@ extern volatile uint8_t tower_lift_fault;
 uint8_t tower_test_fixed_grasp_drop(void);
 uint8_t tower_test_return_to_top(void);
 extern volatile uint8_t tower_place_turn_state;
+uint8_t tower_travel_pose(uint8_t tray);
 uint8_t tower_place_turn_and_retract(void);
 uint8_t tower_place_lower(void);
 uint8_t tower_place_return_to_zero(void);

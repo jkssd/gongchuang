@@ -218,15 +218,28 @@ void tower_axis_init(void)
 //------------------------------------------------------------------------------------------------------------------*/
 uint8_t tower_axis_home(void)
 {
-    /* One attempt per boot, including a negative answer. */
+    /* Never repeat a successful axis or re-trigger a still homing drive. */
     static uint8_t attempted, accepted;
     if (!MotorUart_Lock(&huart3)) return 0U;
     if (!attempted) {
-        attempted = 1U;
-        accepted = ta_diao_home();
+        attempted=1U;
+        accepted=ta_diao_home();
         if (!accepted) {
-            tower_lite_home_fault = tower_lite_home_ack[0] != 2 ? 5U : 6U;
             home_failure_probe();
+            const uint8_t a[]={TA_ADDR_QIANHOU,TA_ADDR_DIZUO};
+            const uint8_t mode[]={TA_HOME_QIANHOU_MODE,TA_HOME_DIZUO_MODE};
+            for (unsigned i=0;i<2;i++) {
+                if (tower_lite_home_ack[i]==2) continue;
+                if (tower_home_diag[i]>=0 && (tower_home_diag[i]&0x0c)) continue;
+                osDelay(150U);
+                home_enable_spaced(a[i],true,false);
+                (void)home_trigger_spaced(a[i],mode[i],false);
+            }
+            accepted=tower_lite_home_ack[0]==2 && tower_lite_home_ack[1]==2;
+            if (!accepted) {
+                tower_lite_home_fault=tower_lite_home_ack[0]!=2?5U:6U;
+                home_failure_probe();
+            }
         }
     }
     MotorUart_Unlock(&huart3);

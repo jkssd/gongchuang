@@ -37,8 +37,11 @@
 #define VIS_SCAN_LEN 7
 #define VIS_HB_LEN   6
 #define VIS_BUF_SIZE 32
+#define VIS_TABLE 0x13U  /* stationary 300 mm platter, never a ring */
 #define VIS_PNP 0x12U
 #define VIS_PNP_LEN 20U
+#define VIS_EMPTY 0x1AU
+#define VIS_LOADED 0x1BU
 /* Maix 1.0.38+ 可在同一帧尾部附加 8 字节侧环偏移。固定落点只读公共部分。 */
 #define VIS_PNP_EXT 0x18U
 #define VIS_PNP_EXT_LEN 28U
@@ -157,7 +160,7 @@ static void vision_flush_command(void);
 static uint8_t type_to_len(uint8_t t)
 {
     if (t == VIS_PNP_EXT) return VIS_PNP_EXT_LEN;
-    if (t == VIS_PNP) return VIS_PNP_LEN;
+    if (t == VIS_PNP || t == VIS_TABLE || t == VIS_EMPTY || t == VIS_LOADED) return VIS_PNP_LEN;
     if (t == VIS_RING || t == VIS_RING_NEAREST) return VIS_RING_LEN;
     if (t == VIS_QR || t == VIS_QR_ALT) return VIS_QR_LEN;
     if (t == VIS_SCAN || t == VIS_RESET) return VIS_SCAN_LEN;
@@ -402,13 +405,28 @@ void BSP_VISION_Poll(void)
             }
         }
     }
-    else if ((frame[1] == VIS_PNP && n == VIS_PNP_LEN) ||
+    else if (((frame[1] == VIS_PNP || frame[1] == VIS_TABLE ||
+               frame[1] == VIS_EMPTY || frame[1] == VIS_LOADED) && n == VIS_PNP_LEN) ||
              (frame[1] == VIS_PNP_EXT && n == VIS_PNP_EXT_LEN))
     {
         const uint8_t delta = (uint8_t)(frame[3] - pnp_frame.sequence);
-        if (requested_ring_mode != VIS_PNP || frame[2] != pnp_token ||
+        if (requested_ring_mode != (frame[1]==VIS_PNP_EXT?VIS_PNP:frame[1]) || frame[2] != pnp_token ||
             frame[4] > 7U || frame[5] >= 230U ||
             (pnp_have_seq && (!delta || delta >= 128U))) return;
+        uint8_t action = VIS_WAIT, boxes = 0U;
+        if (frame[1] == VIS_EMPTY || frame[1] == VIS_LOADED) {
+            action = frame[14];
+            boxes = frame[15];
+            /* A suggestion cannot also be a measured point. A centre-only
+               recheck is admissible only after a triple in this job. */
+            if (action > VIS_CENTER || boxes > 3U || frame[16] || frame[17] ||
+                (frame[4] && (frame[4] != 2U || action != VIS_CENTER || !boxes)) ||
+                (action == VIS_BACK && boxes != 2U) ||
+                ((action == VIS_RIGHT || action == VIS_LEFT) && (boxes < 1U || boxes > 2U)) ||
+                (boxes == 3U && action != VIS_CENTER)) return;
+        }
+        pnp_frame.action = action;
+        pnp_frame.boxes = boxes;
         pnp_frame.rx_ms = rx_ms;
         pnp_frame.sequence = frame[3];
         pnp_frame.mask = frame[4];
@@ -420,6 +438,8 @@ void BSP_VISION_Poll(void)
             pnp_frame.u10[i] = (int16_t)(((uint16_t)p[0] << 8) | p[1]);
             pnp_frame.v10[i] = (int16_t)(((uint16_t)p[2] << 8) | p[3]);
         }
+        if (frame[1]==VIS_EMPTY || frame[1]==VIS_LOADED)
+            pnp_frame.u10[2] = pnp_frame.v10[2] = 0;
         pnp_frame.line_count = 0U;
         pnp_frame.line_tenths = 0;
         if (!(pnp_frame.mask & 1U) &&
@@ -648,22 +668,22 @@ void BSP_VISION_RequestRing2(void)
     BSP_VISION_RequestRing(2U);
 }
 
-void BSP_VISION_PnPBegin(void)
+static void pnp_begin(uint8_t mode)
 {
     if (++pnp_token == 0U) ++pnp_token;
-    requested_ring_mode = VIS_PNP;
+    requested_ring_mode = mode;
     pnp_new = pnp_have_seq = 0U;
     pnp_request_ms = HAL_GetTick();
-    vision_send_cmd(VIS_PNP, pnp_token);
+    vision_send_cmd(mode, pnp_token);
 }
 
-uint8_t BSP_VISION_PnPRead(vision_pnp_t *out)
+static uint8_t pnp_read(vision_pnp_t *out,uint8_t mode)
 {
-    if (requested_ring_mode != VIS_PNP || out == NULL) return 0U;
+    if (requested_ring_mode != mode || out == NULL) return 0U;
     if (HAL_GetTick() - pnp_request_ms >= 400U)
     {
         pnp_request_ms = HAL_GetTick();
-        vision_send_cmd(VIS_PNP, pnp_token);
+        vision_send_cmd(mode, pnp_token);
     }
     BSP_VISION_Poll();
     if (!pnp_new) return 0U;
@@ -673,6 +693,18 @@ uint8_t BSP_VISION_PnPRead(vision_pnp_t *out)
     *out = pnp_frame;
     return 1U;
 }
+
+void BSP_VISION_PnPBegin(uint8_t profile)
+{
+    pnp_begin(profile==PNP_EMPTY ? VIS_EMPTY : profile==PNP_LOADED ? VIS_LOADED : VIS_PNP);
+}
+void BSP_VISION_TableBegin(void) { pnp_begin(VIS_TABLE); }
+uint8_t BSP_VISION_PnPRead(vision_pnp_t *out)
+{
+    uint8_t mode=requested_ring_mode;
+    return (mode==VIS_EMPTY || mode==VIS_LOADED || mode==VIS_PNP) && pnp_read(out,mode);
+}
+uint8_t BSP_VISION_TableRead(vision_pnp_t *out) { return pnp_read(out,VIS_TABLE); }
 
 void BSP_VISION_RequestCameraGyro(void)
 {

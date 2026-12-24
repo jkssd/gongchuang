@@ -14,6 +14,7 @@ extern volatile float ops_jiao;               // 场地系航向rad（yaw_rel喂
 void ops_pos_init(float x, float y);          /* 上电启动，只调一次；重锚用ops_pos_reset */
 void ops_pos_reset(float x, float y);         /* 到已知坐标站点时重锚 */
 void ops_pos_tick(void);                      /* TIM7每1ms：读计数攒增量 */
+void ops_map_shift(float dx,float dy,float da);
 uint8_t ops_yaw_update(float xin_jiao);       /* 1=接受本帧，禁止中断调用 */
 
 /* 标定辅助：自 ops_pos_init 起累计的前轮/侧轮原始计数（已处理16位回绕）。

@@ -18,11 +18,13 @@ typedef struct {
 extern volatile s4_debug_t s4_dbg;
 
 /* Both ring stations, called by MapTask with the claw at the camera pose. */
-uint8_t S4_Calibrate(float heading_deg);
+uint8_t S4_Calibrate(float heading_deg, uint8_t stacked);
 /* Retry from rest without shifting the station reference or extending the
    allowed travel. The last reason determines whether motion is allowed. */
 uint8_t S4_Reacquire(uint8_t reason);
 /* Valid only for a second, independent stopped R2 fix with a stable line. */
+uint8_t S4_RelativeFix(s4_point_t *delta);
+void S4_ShiftFix(s4_point_t delta);
 uint8_t S4_MapFix(s4_point_t *goal);
 void S4_Clear(void);
 #endif

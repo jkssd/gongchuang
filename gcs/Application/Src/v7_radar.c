@@ -12,7 +12,7 @@ static uint32_t le32(const uint8_t *b){return le16(b)|(uint32_t)le16(b+2)<<16;}
 static float d2(Point a,Point b){float x=a.x-b.x,y=a.y-b.y;return x*x+y*y;}
 static void observe(Radar *r,Point p)
 {
-    if (v7_zone(p.x,p.y)<0) return;
+    if (v7_zone(p.x,p.y)<0 || v7_work(v7_zone(p.x,p.y))) return;
     for (unsigned i=0;i<v7_map.n;i++) if (d2(p,v7_map.p[i])<=45*45) return;
     Candidate *slot=0;
     for (unsigned i=0;i<2*V7_POSTS;i++) {

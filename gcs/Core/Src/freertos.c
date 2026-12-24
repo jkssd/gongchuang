@@ -32,6 +32,8 @@
 /* Private typedef -----------------------------------------------------------*/
 #include "v7_config.h"
 #include "v7_radar.h"
+#include "v7_usb_radar.h"
+#include "usb_otg.h"
 /* USER CODE BEGIN PTD */
 
 /* USER CODE END PTD */
@@ -54,7 +56,7 @@
 osThreadId_t defaultTaskHandle;
 const osThreadAttr_t defaultTask_attributes = {
   .name = "defaultTask",
-  .stack_size = 128 * 4,
+  .stack_size = 768 * 4,
   .priority = (osPriority_t) osPriorityNormal,
 };
 /* Definitions for PoseTask */
@@ -83,7 +85,7 @@ osThreadId_t TowerTaskHandle;
 const osThreadAttr_t TowerTask_attributes = {
   .name = "TowerTask",
   .stack_size = 1024 * 4,
-  .priority = (osPriority_t) osPriorityNormal,
+  .priority = (osPriority_t) osPriorityNormal1,
 };
 
 /* Private function prototypes -----------------------------------------------*/
@@ -118,7 +120,12 @@ void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName)
   */
 void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN Init */
+#if V7_USB_RADAR_BENCH
+  defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
+  return;
+#else
   MotorUart_Init();
+#endif
 
   /* USER CODE END Init */
 
@@ -139,13 +146,14 @@ void MX_FREERTOS_Init(void) {
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
-#if V7_RADAR_BENCH
+#if V7_OPS_CALIBRATION
+  /* No task capable of autonomous motion is started in hand-push mode. */
+  PoseTaskHandle = osThreadNew(PoseTaskEntry, NULL, &PoseTask_attributes);
+  NavTaskHandle = osThreadNew(NavTaskEntry, NULL, &NavTask_attributes);
+#elif V7_RADAR_BENCH
   const osThreadAttr_t bench={.name="RadarBench",.stack_size=6144,.priority=osPriorityNormal};
   osThreadNew(v7_bench,NULL,&bench);
 #else
-  /* creation of defaultTask */
-  defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
-
   /* creation of PoseTask */
   PoseTaskHandle = osThreadNew(PoseTaskEntry, NULL, &PoseTask_attributes);
 
@@ -157,6 +165,10 @@ void MX_FREERTOS_Init(void) {
 
   /* creation of TowerTask */
   TowerTaskHandle = osThreadNew(TowerTaskEntry, NULL, &TowerTask_attributes);
+
+  /* USB runs after the application tasks. Keep MapTask and USB at
+     equal priority so the busy drive loop still services both radars. */
+  defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
 
 #endif
   /* USER CODE BEGIN RTOS_THREADS */
@@ -178,11 +190,13 @@ void MX_FREERTOS_Init(void) {
 void StartDefaultTask(void *argument)
 {
   /* USER CODE BEGIN StartDefaultTask */
-  /* Infinite loop */
-  for(;;)
-  {
-    osDelay(1);
-  }
+  (void)argument;
+#if !V7_USB_RADAR_BENCH
+  /* MapTask signals once after TowerTask has completed startup. */
+  (void)osThreadFlagsWait(V7_USB_PREPARE,osFlagsWaitAny,osWaitForever);
+  MX_USB_OTG_FS_HCD_Init();
+#endif
+  v7_usb_radar_run();
   /* USER CODE END StartDefaultTask */
 }
 

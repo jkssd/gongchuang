@@ -82,7 +82,12 @@ void    RawTrack_Stop(void);
 uint8_t RawTrack_Stage3Grab(uint8_t color, uint32_t timeout_ms, uint8_t dry_run);
 extern volatile uint8_t rtf_grab_stage, rtf_grab_abort_reason, rtf_stage3_camera_ready;
 extern volatile uint8_t rtf_stage3_pose_correcting, rtf_vision_wait_state;
-extern volatile uint8_t rtf_stage3_search_active;
+extern volatile uint8_t rtf_stage3_search_active, rtf_stage3_wait_color;
+extern volatile uint32_t rtf_stage3_rejected;
+
+/* E82 only. Keep the failed step even after the lift recovers and the tracker exits. */
+typedef struct { uint8_t reason, lift, vision, step; } raw_grab_fault_t;
+extern volatile raw_grab_fault_t raw_grab_fault;
 extern volatile int32_t rtf_stage3_preview_deg10, rtf_stage3_yaw_error_cdeg;
 extern volatile int32_t raw_track_dbg_qh_target, raw_track_dbg_vf, raw_track_dbg_vy;
 #endif /* __BSP_RAW_TRACK_H */

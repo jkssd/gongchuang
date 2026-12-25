@@ -14,6 +14,7 @@
 #include "v7_lidar.h"
 #if V7_LIVE_RADAR
 #include "ops.h"
+#include "Base_motor.h"
 #endif
 #define radar_delay(ms) osDelay(ms)
 #endif
@@ -70,36 +71,65 @@ void v7_usb_in_nak(uint8_t channel)
 
 #if V7_LIVE_RADAR
 extern osThreadId_t defaultTaskHandle;
-static uint8_t launched, parked, restore_irq;
+static uint8_t launched, parked = 1U, restore_irq;
 static volatile uint8_t resync;
 volatile uint32_t v7_usb_pauses, v7_usb_resumes;
+volatile uint32_t v7_usb_timing_errors; /* Watch only, never a station fault. */
 
 /* The USB worker owns only HCD and the radar decoders. It never takes a
-   motor lock. MapTask parks it before any station action, including the
-   first arm retraction. Never clear pending USB events or mask other IRQs. */
+   motor lock. Initially it waits for the first plan with HCD uninitialised.
+   Keep pending USB events intact and mask only the USB interrupt at a job. */
 void v7_usb_park(void)
 {
-    if (parked) return;
-    if (defaultTaskHandle) (void)osThreadSuspend(defaultTaskHandle);
-    restore_irq = NVIC_GetEnableIRQ(OTG_FS_IRQn) != 0U;
-    if (restore_irq) NVIC_DisableIRQ(OTG_FS_IRQn);
+    if (!parked) {
+        /* vTaskSuspend removes the worker from the ready/delay list.
+           On this single core it cannot touch HCD after this returns. */
+        if (osThreadSuspend(defaultTaskHandle) != osOK ||
+            osThreadGetState(defaultTaskHandle) != osThreadBlocked)
+            ++v7_usb_timing_errors;
+        restore_irq = NVIC_GetEnableIRQ(OTG_FS_IRQn) != 0U;
+        resync = 1U;
+        parked = 1U;
+        ++v7_usb_pauses;
+    }
+    NVIC_DisableIRQ(OTG_FS_IRQn);
+    if (NVIC_GetEnableIRQ(OTG_FS_IRQn)) ++v7_usb_timing_errors;
     v7_lidar_enabled = 0U;
-    if (launched) resync = 1U;
-    parked = 1U;
-    ++v7_usb_pauses;
 }
 
-void v7_usb_drive(unsigned axis)
+/* Called by MapTask only. A reroute on an active leg must not stop the
+   stream, clear the confirmation history, or wait for another warm-up. */
+uint32_t v7_usb_begin_plan(void)
 {
-    if (!parked || (!launched && axis != V7_LAUNCH)) return;
-    launched = 1U;
+    if (!v61_transit || !defaultTaskHandle) {
+        ++v7_usb_timing_errors;
+        return 0U;
+    }
+    if (!parked) return 0U;
     parked = 0U;
-    /* After a job, the USB owner must discard the old decoder state
-       before making point clouds visible to the motor loop again. */
-    if (!resync) v7_lidar_enabled = 1U;
+    if (!launched) {
+        v7_lidar_enabled = 1U;
+        if (osThreadFlagsSet(defaultTaskHandle,V7_USB_PREPARE) & osFlagsError) {
+            v7_lidar_enabled = 0U;
+            parked = 1U;
+            ++v7_usb_timing_errors;
+            return 0U;
+        }
+        launched = 1U;
+        ++v7_usb_resumes;
+        return V7_USB_FIRST_PLAN_MS;
+    }
+    /* Keep the old cloud hidden until restart_after_station resets both
+       decoders. The USB owner then re-establishes each stream. */
     if (restore_irq) NVIC_EnableIRQ(OTG_FS_IRQn);
-    if (defaultTaskHandle) (void)osThreadResume(defaultTaskHandle);
+    if (osThreadResume(defaultTaskHandle) != osOK) {
+        NVIC_DisableIRQ(OTG_FS_IRQn);
+        parked = 1U;
+        ++v7_usb_timing_errors;
+        return 0U;
+    }
     ++v7_usb_resumes;
+    return V7_USB_NEXT_PLAN_MS;
 }
 #endif
 
@@ -492,11 +522,6 @@ void v7_usb_radar_run(void)
         if (!error) {
             v7_usb.stage = 7;
             v7_usb.error = 0;
-#if V7_LIVE_RADAR
-            /* Enumeration fits inside the existing placement delay. No
-               UART bridge IN retries during arm stow / tray rotation. */
-            while (!v7_lidar_enabled && !resync && connected()) radar_delay(1u);
-#endif
             while (connected() && !error) {
                 uint32_t now = v7_usb.ms;
 #if V7_LIVE_RADAR

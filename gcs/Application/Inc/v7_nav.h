@@ -22,10 +22,6 @@ static inline unsigned v7_station_type(unsigned phase)
 }
 #define V7_LAUNCH 4U
 #define V7_LAUNCH_SPEED 140.f
-#define V7_BEND_MM 26.f
-float v7_corner_arc(unsigned i,float x,float y,float yaw);
-extern volatile float v7_corner_radius;
-
 
 typedef struct {float x,y;} Point;
 typedef struct {

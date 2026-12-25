@@ -1,5 +1,6 @@
 #ifndef V7_CONFIG_H
 #define V7_CONFIG_H
+#include <stdint.h>
 
 /* 0 正常运行。1 仅手推标定 OPS，四轮失能，不创建跑图和塔吊任务。 */
 #ifndef V7_OPS_CALIBRATION
@@ -52,7 +53,7 @@
 #define V7_SCAN_Y    (-30.f)
 #define V7_SCAN_H      1
 #define V7_RAW_X     0.f
-#define V7_RAW_Y     875.f
+#define V7_RAW_Y     900.f
 #define V7_RAW_H       2
 #define V7_PROC_X     10.f
 #define V7_PROC_Y   (-820.f)
@@ -79,25 +80,44 @@
 /* 夹放使能与离站方式分开。沿用校准后的实测位姿，逐段规划。 */
 #define V7_LIVE_DEPARTURE 1
 
-/* 工位调速。每行分别填写电机转速（rpm）和驱动器加速度档位（0~255）。
-   档位 0 表示直接启动。回零、开局收臂、转场姿态和跑图速度独立。 */
-#include <stdint.h>
-typedef struct { uint16_t rpm; uint8_t acceleration; } v7_tower_profile_t;
+/* 每个轴单独设置转速（rpm）和驱动器加速度档位。同组同轴共用一行。
+   回零、开局收臂、进站展开和跑图速度仍用各自的参数。 */
+typedef struct { uint16_t rpm; uint8_t acceleration; } v7_axis_profile_t;
+typedef struct { v7_axis_profile_t rotate, push, lift; } v7_tower_profile_t;
 
-/* A 组。夹住后抬升、回料盘、放料、空爪回物料位及四五七八阶段搬运。
-   底座旋转、平推、升降三轴共用同一对参数。 */
-#define V7_TRANSFER_TOWER  { .rpm = 108U, .acceleration = 100U }
+/* A 组。原料区夹后抬升、回盘、空爪返回，以及粗加工和暂存区搬运。 */
+#define V7_TRANSFER_ROTATE  { .rpm = 108U, .acceleration = 100U }  /* 1 号旋转 */
+#define V7_TRANSFER_PUSH    { .rpm = 108U, .acceleration = 100U }  /* 3 号平推 */
+#define V7_TRANSFER_LIFT    { .rpm = 108U, .acceleration = 100U }  /* 2 号升降 */
 /* 原料区夹住后底盘回位，按轮速 rpm、rpm/s 调节。 */
 #define V7_TRANSFER_BACK_RPM    120.0f
 #define V7_TRANSFER_BACK_RPM_S  360.0f
 
-/* B 组。三、六阶段视觉跟踪平推、预下爪、最终下爪。 */
-#define V7_PICK_TOWER      { .rpm = 150U, .acceleration = 200U }
+/* 3 号平推轴，电机角度向收回方向增大。开机回零仍以机械 0° 为基准。
+   原料区前伸至工作下限，在前端容差内仍需前伸时由底盘补偿。 */
+#define V7_PUSH_WORK_MIN_DEG     20.0f
+#define V7_PUSH_FRONT_TOL_DEG    15.0f
+/* 角度验收统一计入半个编码器计数，35° 对应的最近读数为 6372。 */
+#define V7_PUSH_FRONT_WINDOW_DEG (V7_PUSH_FRONT_TOL_DEG + 180.0f / 65536.0f)
+
+/* B 组。三、六阶段视觉跟踪和下爪。现有跟踪过程不转动塔吊底座。 */
+#define V7_PICK_ROTATE      { .rpm = 150U, .acceleration = 200U }  /* 1 号旋转，预留 */
+#define V7_PICK_PUSH        { .rpm = 150U, .acceleration = 200U }  /* 3 号平推 */
+#define V7_PICK_LIFT        { .rpm = 150U, .acceleration = 200U }  /* 2 号升降 */
 /* 视觉跟踪时的底盘限速和两个方向共用的软件加减速度。 */
 #define V7_PICK_FORWARD_MM_S     46.0f
 #define V7_PICK_LATERAL_MM_S    165.0f
 #define V7_PICK_ACCEL_MM_S2     600.0f
 #define V7_PICK_SEARCH_MM_S     100.0f  /* 丢目标时回搜索起点 */
+
+/* 组合时按轴名对应，调试只需要改上面的六行。 */
+#define V7_TRANSFER_TOWER { .rotate = V7_TRANSFER_ROTATE, .push = V7_TRANSFER_PUSH, .lift = V7_TRANSFER_LIFT }
+#define V7_PICK_TOWER     { .rotate = V7_PICK_ROTATE, .push = V7_PICK_PUSH, .lift = V7_PICK_LIFT }
+
+/* 仅在每次离站规划前等新点云。首次包含 USB 枚举。单位 ms。 */
+#define V7_USB_FIRST_PLAN_MS 1800U
+#define V7_USB_NEXT_PLAN_MS   900U
+
 #ifndef V7_USB_RADAR_BENCH
 #define V7_USB_RADAR_BENCH 0
 #endif

@@ -295,13 +295,16 @@ def material_matches_hsv(frame, x0, y0, x1, y1, limits, ratio):
     return cv2.countNonZero(mask) * 100 >= mask.size * ratio
 
 
-def yolo_detections(detector, labels, frame, tracked_label=None):
+def yolo_detections(detector, labels, frame, tracked_label=None, pickup=False, single=False):
     fh, fw = frame.shape[:2]
     mw, mh = detector.input_width(), detector.input_height()
     work = frame if (fw, fh) == (mw, mh) else cv2.resize(frame, (mw, mh))
     rgb = cv2.cvtColor(work, cv2.COLOR_BGR2RGB)
     model_img = image.cv2image(rgb, bgr=False)
-    objects = detector.detect(model_img, conf_th=YOLO_CONF, iou_th=YOLO_IOU)
+    # In pickup mode the controller consumes only material detections >= .40.
+    # Keep the weaker blue proposals for the existing two-shade vote.
+    threshold = (OCCLUDED_MIN_SCORE if tracked_label in BLUE_LABELS else MATERIAL_MIN_SCORE) if pickup else YOLO_CONF
+    objects = detector.detect(model_img, conf_th=threshold, iou_th=YOLO_IOU)
     sx, sy = fw / float(mw), fh / float(mh)
     result = []
     hsv_settings = blue_config()
@@ -310,7 +313,9 @@ def yolo_detections(detector, labels, frame, tracked_label=None):
         if not 0 <= class_id < len(labels):
             continue
         label = labels[class_id]
-        if label not in KNOWN_LABELS:
+        if label not in (MATERIAL_LABELS if pickup else KNOWN_LABELS):
+            continue
+        if single and label != tracked_label and not (tracked_label in BLUE_LABELS and label in BLUE_LABELS):
             continue
         score = float(obj.score)
         threshold = MATERIAL_MIN_SCORE if label in MATERIAL_LABELS else RING_MIN_SCORE
@@ -1308,7 +1313,7 @@ _S4_REF = np.append(cv2.undistortPoints(
     _s4p_K, _s4p_DIST).reshape(2), 1.)
 
 
-def _table_measure(frame):
+def _table_measure(frame, captured=None):
     """The stationary rim is a landmark even while all three pieces move."""
     if frame.shape[:2] != (480,640):
         return None
@@ -1317,6 +1322,10 @@ def _table_measure(frame):
     contours = cv2.findContours(edges,cv2.RETR_LIST,cv2.CHAIN_APPROX_NONE)[-2]
     good = []
     for arc in sorted(contours,key=len,reverse=True)[:8]:
+        # STM32 rejects table measurements at 200 ms. Do not start another
+        # ellipse fit on an expired frame while a pickup request is waiting.
+        if captured is not None and pytime.monotonic()-captured >= .200:
+            return None
         if len(arc)<360:
             break
         pts = arc.reshape(-1,2)
@@ -2246,7 +2255,114 @@ def raw_watch_send(watch, detections, width, height, now):
     return best
 
 
-def stage3_send(watch, detections, frame, captured, mode):
+
+# One current-image measurement between full detections, only during approach.
+# Near the gripper every packet comes from a new inference.
+S3_FOLLOW_MIN_SCORE = .70
+S3_FOLLOW_MAX_S = .125
+S3_FULL_RADIUS_PX = 64
+S3_FRAME_S = .250
+S3_POLL_S = .020  # STM32 has one mailbox and a 20 ms tracking loop.
+
+
+def _pickup_far(edges):
+    x0, y0, x1, y1 = edges
+    return max(abs((x0+x1)*.5-RAW_REF_X_640), abs((y0+y1)*.5-RAW_REF_Y_640)) > S3_FULL_RADIUS_PX
+
+
+class PickupFrames:
+    """Keep only a single, recent detector reference for this colour request."""
+    def __init__(self, now):
+        self.anchor = None
+        self.since = self.last = now
+        self.full = self.fast = self.tx = self.late = self.failed = 0
+        self.max_gap = self.max_age = 0.
+
+    def remember(self, frame, selected, captured):
+        self.anchor = None
+        if (selected is None or selected["score"] < S3_FOLLOW_MIN_SCORE or
+                frame.shape[:2] != (480, 640) or not _pickup_far(selected["observed_edges"])):
+            return
+        x0, y0, x1, y1 = selected["observed_edges"]
+        if min(x0, y0, 640-x1, 480-y1) < 8 or min(x1-x0, y1-y0) < 28:
+            return
+        # Include the object boundary. A plain black interior is not a template.
+        patch = frame[y0-4:y1+4:2, x0-4:x1+4:2].copy()
+        if cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).std() >= 16:
+            self.anchor = captured, selected, patch
+
+    def follow(self, frame, captured, label):
+        anchor, self.anchor = self.anchor, None
+        if anchor is None or frame.shape[:2] != (480, 640):
+            return None
+        stamp, selected, patch = anchor
+        if label != selected["label"] or not 0 < captured-stamp <= S3_FOLLOW_MAX_S:
+            return None
+        x0, y0, x1, y1 = selected["observed_edges"]
+        # The displacement is measured on this frame, never extrapolated.
+        r = min(12, (min(x1-x0, y1-y0)+3)//8, (min(x0,y0,640-x1,480-y1)-4)//2)
+        if r < 4:
+            return None
+        area = frame[y0-4-2*r:y1+4+2*r:2, x0-4-2*r:x1+4+2*r:2]
+        scores = cv2.matchTemplate(area, patch, cv2.TM_CCOEFF_NORMED)
+        _, peak, _, (x,y) = cv2.minMaxLoc(scores)
+        if not (peak >= .90 and 0 < x < 2*r and 0 < y < 2*r):
+            return None
+        scores[max(0,y-2):y+3, max(0,x-2):x+3] = -1
+        if scores.max() >= peak-.035:
+            return None
+        candidate = area[y:y+patch.shape[0], x:x+patch.shape[1]]
+        if max(cv2.mean(cv2.absdiff(candidate, patch))[:3]) > 14:
+            return None
+        dx, dy = 2*(x-r), 2*(y-r)
+        edges = x0+dx, y0+dy, x1+dx, y1+dy
+        if not _pickup_far(edges):
+            return None
+        settings = blue_config()
+        if label in BLUE_LABELS:
+            blue = blue_hsv_detection(frame, *edges, settings)
+            if not blue or blue[0] != label:
+                return None
+        elif label in settings and not material_matches_hsv(frame, *edges, settings[label], settings["ratio"]):
+            return None
+        return dict(selected, x=edges[0], y=edges[1], w=x1-x0, h=y1-y0,
+                    cx=(x0+x1)//2+dx, cy=(y0+y1)//2+dy, observed_edges=edges)
+
+    def record(self, captured, sent):
+        now = pytime.monotonic()
+        age = now-captured
+        self.max_age = max(self.max_age, age)
+        if not sent:
+            self.failed += 1
+        elif age > S3_FRAME_S:
+            self.late += 1
+        else:
+            self.tx += 1
+            self.max_gap = max(self.max_gap, now-self.last)
+            self.last = now
+        if now-self.since >= 2.:
+            print("[S3] tx=%.1f fps full=%d roi=%d max_age=%.0fms max_gap=%.0fms late=%d err=%d" %
+                  (self.tx/(now-self.since), self.full, self.fast, 1000*self.max_age,
+                   1000*self.max_gap, self.late, self.failed))
+            self.since = now
+            self.full = self.fast = self.tx = self.late = self.failed = 0
+            self.max_age = self.max_gap = 0.
+
+
+def pickup_mode_change(current):
+    """Consume a repeat without resetting the tracker or dropping a valid frame."""
+    cmd = uart_poll_command()
+    if cmd == current:
+        if current is not None and current[0] in (CMD_STAGE3, CMD_STAGE3_OBJECTS):
+            _raw_watch["until"] = pytime.monotonic()+60.
+        return None
+    if cmd is not None and cmd[0] == CMD_CAMERA_GYRO:
+        uart_send_camera_gyro()
+        return None
+    return cmd
+
+
+def stage3_send(watch, detections, frame, captured, mode, stats=None):
     now = pytime.monotonic()
     if not watch["color"] or now > watch["until"]:
         return None, []
@@ -2291,11 +2407,22 @@ def stage3_send(watch, detections, frame, captured, mode):
     if mode == CMD_STAGE3_OBJECTS:
         age = min(65535, round(1000 * (pytime.monotonic() - captured)))
         body[4], body[5] = age >> 8, age & 255
+    elif pytime.monotonic()-captured > .180:
+        # Legacy 0x0F carries no age. Drop slow images here, leaving time
+        # for the serial link and controller to consume a current position.
+        if stats is not None:
+            stats.late += 1
+        return None, []
+    sent = False
     if _uart is not None:
         try:
-            _uart.write(bytes([FRAME_HEAD] + body + [sum(body) & 0xFF, FRAME_TAIL]))
+            packet = bytes([FRAME_HEAD] + body + [sum(body) & 0xFF, FRAME_TAIL])
+            written = _uart.write(packet)
+            sent = written is None or written == len(packet)
         except Exception:
             pass
+    if stats is not None:
+        stats.record(captured, sent)
     return target, objects
 
 
@@ -3093,15 +3220,15 @@ class LatestCamera:
             if not ok:
                 pytime.sleep(.02)
 
-    def read(self):
+    def read(self, timeout=.25):
         if self.worker is None:
             ok, frame = self.cap.read()
             return ok, frame, pytime.monotonic()
         with self.ready:
             if self.pending is None:
-                self.ready.wait(.25)
+                self.ready.wait(timeout)
             result, self.pending = self.pending, None
-        return result if result is not None else (False, None, pytime.monotonic())
+        return result if result is not None else (False, None, None)
 
     def release(self):
         self.running = False
@@ -3160,7 +3287,7 @@ class S4Video:
             print("[S4] MJPEG worker stopped", exc)
             self.disabled = True
 
-    def put(self, frame, detections=(), selected=None, line=None, prediction=None):
+    def put(self, frame, detections=(), selected=None, line=None, prediction=None, realtime=False):
         packet = (frame, detections, selected, line, prediction)
         if self.active is None and not self.disabled:
             try:
@@ -3174,7 +3301,8 @@ class S4Video:
                 self.disabled = True
                 self.active = None
         if self.disabled:
-            self._show(*packet)
+            if not realtime:
+                self._show(*packet)
         else:
             self.frames.append(packet)
             self.wake.set()
@@ -3189,7 +3317,7 @@ class S4Video:
 
 
 def main():
-    print("[w1] v1.0.45 USB 640x480 @ 30 FPS target")
+    print("[w1] v1.0.48 USB 640x480 @ 30 FPS target")
     cap = None
     stream = None
     s4_video = None
@@ -3291,6 +3419,7 @@ def main():
         ring_nearest = False
         material_nearest = False
         stage3_mode = 0
+        pickup = pending_command = None
         table_token = table_seq = 0
         pnp_token = pnp_seq = storage_seq = 0
         s4_tracker = S4Tracker()
@@ -3304,7 +3433,8 @@ def main():
         while not app.need_exit():
             uart_camera_ready_tick()
             # ---- 轮询 STM32 模式命令（原工程流程：STM32 走到扫码点发 MODE_QR）----
-            command = uart_poll_command()
+            command = pending_command if pending_command is not None else uart_poll_command()
+            pending_command = None
             if command is not None and command[0] == CMD_CAMERA_GYRO:
                 uart_send_camera_gyro()
                 command = None
@@ -3312,6 +3442,11 @@ def main():
                 mode, color = command
                 if command != last_command:
                     mode_since = pytime.monotonic()
+                    if mode in (CMD_STAGE3, CMD_STAGE3_OBJECTS):
+                        pickup = PickupFrames(mode_since)
+                        box_filter.tracks.clear()
+                    else:
+                        pickup = None
                     last_command = command
                 table_token = color if mode == CMD_TABLE else 0
                 if mode in (CMD_EMPTY_ROW, CMD_LOADED_ROW) and color:
@@ -3410,7 +3545,7 @@ def main():
                 continue
 
             if cap is None:
-                cap, dev = open_usb_camera(wait_seconds=3)
+                cap, dev = open_usb_camera(wait_seconds=.5 if pickup else 3)
                 if cap is not None:
                     cap = LatestCamera(cap)
                     fails = 0
@@ -3420,8 +3555,12 @@ def main():
                 continue
 
             read_at = pytime.monotonic()
-            ret, frame, captured = cap.read()
+            ret, frame, captured = cap.read(.040 if pickup or table_token else .25)
             read_ms = 1000 * (pytime.monotonic() - read_at)
+            if (pickup or table_token) and captured is None:
+                # Quiescent USB reader. Service heartbeat and commands without
+                # joining a thread still in read() or consuming an old image.
+                continue
             if ret and captured < mode_since:
                 continue  # Discard a pending frame from the preceding command.
             if not ret or frame is None:
@@ -3436,7 +3575,10 @@ def main():
                     except Exception:
                         pass
                     cap = None
-                    s4_video.stop()
+                    if pickup:
+                        pickup.anchor = None
+                    elif not table_token:
+                        s4_video.stop()
                     fails = 0
                 pytime.sleep(0.02)
                 continue
@@ -3446,13 +3588,17 @@ def main():
                 # Dedicated stationary observation. Never slow the 0x11
                 # moving pickup loop, and never reuse a ring prediction.
                 table_seq = (table_seq+1)&255
-                hit = _table_measure(frame)
+                hit = _table_measure(frame, captured)
+                pending_command = pickup_mode_change(last_command)
+                if pending_command is not None:
+                    continue
                 if _uart is not None:
                     try:
                         _uart.write(_table_packet(hit,table_token,table_seq,
                             1000*(pytime.monotonic()-captured)))
                     except Exception:
                         pass
+                s4_video.put(frame, realtime=True)
                 continue
 
             # Fresh solve for each captured frame. No reuse across commands.
@@ -3463,7 +3609,41 @@ def main():
                 s4_session = session
             observed = None
             fast = s4_tracker.follow(frame, captured, bool(pnp_token)) if session>=0 else None
-            if fast is not None:
+            if stage3_mode:
+                if pytime.monotonic()-captured >= S3_FRAME_S:
+                    pickup.anchor = None
+                    pickup.late += 1
+                    continue
+                try:
+                    target = pickup.follow(frame, captured, _raw_watch["label"])
+                except (cv2.error, ValueError):
+                    target = None
+                if target is None:
+                    infer_at = pytime.monotonic()
+                    detections = yolo_detections(detector, labels, frame, _raw_watch["label"],
+                                                 pickup=True, single=stage3_mode == CMD_STAGE3)
+                    detections = box_filter.update(detections, pytime.monotonic())
+                    pickup.full += 1
+                    slow = pytime.monotonic()-infer_at >= 1./CAMERA_FPS
+                else:
+                    detections = [target]
+                    pickup.fast += 1
+                    # A queued image can finish just after YOLO. Avoid two
+                    # replies in one controller tick. Include pacing in age.
+                    wait = pickup.last + S3_POLL_S - pytime.monotonic()
+                    if wait > 0:
+                        pytime.sleep(wait)
+                # A switch during inference supersedes this entire result.
+                pending_command = pickup_mode_change(last_command)
+                if pending_command is not None:
+                    continue
+                selected, _ = stage3_send(_raw_watch, detections, frame, captured, stage3_mode, pickup)
+                # If full inference already keeps up with the camera, use it
+                # on every frame. Never start a local track on ambiguous IDs.
+                if (target is None and slow and
+                        selected and sum(d["label"] == selected["label"] for d in detections) == 1):
+                    pickup.remember(frame, selected, captured)
+            elif fast is not None:
                 observed, detections = fast
                 selected = None
                 if pnp_token:
@@ -3475,7 +3655,7 @@ def main():
                     RING_LABELS[ring_watch - 1] if ring_watch in (1, 3) else _raw_watch["label"])
                 detections = yolo_detections(detector, labels, frame, tracked_label)
 
-                if pnp_token or stage3_mode or material_nearest or ring_watch or any(item["label"] == _raw_watch["label"] and
+                if pnp_token or material_nearest or ring_watch or any(item["label"] == _raw_watch["label"] and
                        item["score"] >= MATERIAL_MIN_SCORE for item in detections):
                     _raw_watch["crop_candidate"] = None
                 else:
@@ -3502,8 +3682,6 @@ def main():
                         observed = stage4_measure(frame,detections,s4_tracker,captured,True)
                         stage4_reply(observed,pnp_token,pnp_seq,captured,s4_tracker.line,detections)
                     selected = None
-                elif stage3_mode:
-                    selected, objects = stage3_send(_raw_watch, detections, frame, captured, stage3_mode)
                 elif ring_watch:
                     if ring_nearest:
                         selected = uart_send_ring_nearest(detections, frame_width, frame_height)
@@ -3529,7 +3707,7 @@ def main():
             prediction = s4_tracker.r2_prediction if s4_frame and row is None and pnp_token else None
             # UART has already been written. Rendering and JPEG share one
             # latest-only queue, including raw pickup and empty detections.
-            s4_video.put(frame, detections, selected, line, prediction)
+            s4_video.put(frame, detections, selected, line, prediction, realtime=bool(stage3_mode))
 
             frame_count += 1
             now = pytime.monotonic()

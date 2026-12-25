@@ -695,32 +695,6 @@ int v7_repair(float x,float y,float heading,unsigned phase)
     return plan(x,y,heading,phase,1);
 }
 
-/* Only a through elbow at an outer corner can roll. A merged long
-   straight still approaches the last neighbour with no turn command.
-   +R moves forward around the bend, -R backs around it. */
-float v7_corner_arc(unsigned i,float x,float y,float yaw)
-{
-    if (i<2 || i+1>=v7_len || v7_changed() || v7_escaping) return 0.f;
-    const wp_t *a=&route[i-2], *in=&route[i-1], *w=&route[i], *out=&route[i+1];
-    int z=v7_zone(w->x,w->y);
-    if ((z!=0 && z!=4 && z!=20 && z!=24) || v7_zone(x,y)!=z ||
-        v7_zone(a->x,a->y)==z || v7_zone(out->x,out->y)==z ||
-        !w->spin || w->dwell || in->spin || in->dwell || out->spin ||
-        in->phase!=w->phase || out->phase!=w->phase || out->th!=w->th ||
-        in->x!=w->x || in->y!=w->y ||
-        !((in->axis==1 && out->axis==2) || (in->axis==2 && out->axis==1)) ||
-        fabsf(remainderf(w->th-in->th,360.f))!=90.f ||
-        fabsf(remainderf(yaw-in->th,360.f))>1.5f ||
-        hypotf(w->x-x,w->y-y)>V7_BEND_MM+8.f) return 0.f;
-    static const int unit[]={1,0,-1,0};
-    unsigned h=((unsigned)(in->th/90.f))&3U, k=((unsigned)(w->th/90.f))&3U;
-    float arrival=(w->x-a->x)*unit[h]+(w->y-a->y)*unit[(h+3)&3];
-    float leave=(out->x-w->x)*unit[k]+(out->y-w->y)*unit[(k+3)&3];
-    /* Reversing the drive direction at the vertex requires a full stop. */
-    if (arrival*leave<=0.f || fabsf(arrival)<120.f || fabsf(leave)<120.f) return 0.f;
-    return copysignf(V7_BEND_MM,arrival);
-}
-
 /* Local guard for station work. Commands use forward/left mm/s and rad/s. */
 int v7_guard(float x,float y,float yaw,float f,float l,float w,float horizon)
 {

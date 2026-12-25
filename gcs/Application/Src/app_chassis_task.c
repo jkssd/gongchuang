@@ -198,7 +198,6 @@ static void boot_abort(uint8_t reason)
 #include "v7_lidar.h"
 #if V7_LIVE_RADAR
 #include "v7_usb_radar.h"
-extern osThreadId_t defaultTaskHandle;
 #endif
 #define ROUTE_LEN v7_len
 volatile uint8_t app_dbg_raw_count;
@@ -278,27 +277,6 @@ static uint8_t reject_leg(uint32_t detail,float yaw)
     return NAV_INVALID;
 }
 
-/* The approach may stop one radius before a planned outside pivot.
-   Measure the actual tangent point. A trim, retry or late arrival cannot
-   turn a normal pivot into a rolling turn. */
-static float bend_at(const wp_t *w,unsigned i,float x,float y,float yaw)
-{
-    if (i>=v7_len || w!=&route[i]) return 0.f;
-    float r=v7_corner_arc(i,x,y,yaw);
-    if (!r) return 0.f;
-    float a=route[i-1].th*.01745329252f;
-    float dx=w->x-x,dy=w->y-y;
-    float along=dx*cosf(a)+dy*sinf(a);
-    int turn=remainderf(w->th-route[i-1].th,360.f)>0.f?1:-1;
-    /* The outer lane can still carry its keep-out offset at the tangent.
-       Preserve the original tolerance towards the forbidden square. */
-    float outside=route[i-1].axis==1 ? (y-w->y)*copysignf(1.f,w->y)
-                                      : (x-w->x)*copysignf(1.f,w->x);
-    if (fabsf(along-r)>7.f || outside < -7.f || outside > V7_KEEP_OUT_MM ||
-        !v7_lidar_corner_clear(r,turn,HAL_GetTick())) return 0.f;
-    return along;
-}
-
 /* Retry navigation only. Never rewind a QR, grab or completed ring job. */
 static uint8_t route_motion(const wp_t *w, uint32_t epoch)
 {
@@ -359,27 +337,18 @@ static uint8_t route_motion(const wp_t *w, uint32_t epoch)
                  !v7_live_clear(x,y,X,Y,h,w->spin,delta))) v613_nav_reason=reject_leg(2,delta);
         else if (!straight && !w->spin && fabsf(delta)>1.0f) v613_nav_reason=reject_leg(1,delta);
         else if (w->spin) {
-            v7_corner_radius=attempt?0.f:bend_at(w,app_dbg_map_idx-1U,x,y,yaw);
+            /* 跑图所有转点均先走到位，再原地转向。 */
             ok=turn_to_head(w->th);
-            v7_corner_radius=0.f;
         }
         else {
-            float bend=0.f;
             if (w->axis!=V7_LAUNCH) {
-                unsigned i=app_dbg_map_idx;
-                if (i && i<v7_len && w==&route[i-1] &&
-                    v7_corner_arc(i,w->x,w->y,w->th)!=0.f)
-                    bend=copysignf(V7_BEND_MM,remainderf(route[i].th-w->th,360.f));
                 v7_trace_begin(x,y,X,Y,h);
                 v7_trace_bearing(yaw);
             }
             v7_track_offset=w->axis==1?w->y:w->x;
             if (parking) v6_slow_route=1;
             v7_drive_axis=w->axis;
-#if V7_LIVE_RADAR
-            v7_usb_drive(w->axis);
-#endif
-            ok=goto_xy_ops(X,Y,w->th,bend,0U,0.f);
+            ok=goto_xy_ops(X,Y,w->th,0.f,0U,0.f);
             v7_drive_axis=0U;
             if (ok && w->dwell && fabsf(remainderf(ops_jiao*57.2957795f-w->th,360.f))>V6_SPIN_TRIM_DEG)
                 ok=turn_to_head(w->th);
@@ -429,7 +398,27 @@ static void plan_from_ops(unsigned phase,int repair)
     Motor_Stop();app_dbg_map_phase=phase;app_dbg_map_stage=118U;++app_dbg_map_fail;
 }
 
-static void plan_next(unsigned phase) { plan_from_ops(phase,0); }
+/* 只在本阶段成功完成、机械臂已到行驶姿态后进入。途中重规划只调用
+   plan_from_ops，不允许它改变 USB 任务状态。 */
+static void start_transfer(unsigned phase,int repair)
+{
+    app_dbg_map_phase=phase;
+    app_dbg_map_stage=4U;
+    v61_transit=1U;
+#if V7_LIVE_RADAR
+    /* 首次和每次工作结束后先收新帧。等待期间继续更新 OPS 并让出 CPU。
+       单路缺帧时仍沿用所有已确认的障碍，行驶中继续接收。 */
+    const uint32_t budget=app_sim_nav ? 0U : v7_usb_begin_plan();
+    if (budget) {
+        const uint32_t start=HAL_GetTick();
+        while (HAL_GetTick()-start<budget && !v7_lidar_plan_ready(HAL_GetTick())) {
+            base_pose_poll();
+            osDelay(5U);
+        }
+    }
+#endif
+    plan_from_ops(phase,repair);
+}
 
 static uint8_t replan_aligned,update_retries;
 static uint8_t recover_leg(unsigned i,const wp_t *w,unsigned *used)
@@ -692,7 +681,7 @@ static uint8_t app_prepare_stage3(void)
 {
     app_dbg_grab_cycles = 0U;
     app_dbg_map_stage = 76U;
-    if (!tower_qianhou_move_timed(TL_QIANHOU_HOME_DEG))
+    if (!tower_qianhou_move_timed(V7_PUSH_WORK_MIN_DEG))
     {
         app_dbg_map_stage = 74U;
         return 0U;
@@ -883,15 +872,15 @@ static uint8_t app_run_grab_cycles(const uint8_t colors[3], const uint8_t rings[
         }
 
         app_dbg_map_stage = 87U;
-        if (!tower_place_return_to_zero())
+        /* 最后一件留在料盘上方。只有回到取料视角才能复测转盘。 */
+        const uint8_t leave_on_tray = !APP_STATION_TEST && !app_sim_nav &&
+            app_dbg_grab_cycles + 1U == APP_GRAB_CYCLE_COUNT;
+        if (!(leave_on_tray ? tower_grasp_recover_to_top() : tower_place_return_to_zero()))
         {
             app_dbg_map_stage = 88U;
             break;
         }
-
-        /* Return-to-zero restores the same camera height, extension and
-           azimuth. Each new observation includes all previous OPS fixes. */
-        table_recheck(&ref,&valid);
+        if (!leave_on_tray) table_recheck(&ref,&valid);
         app_dbg_grab_cycles++;
         ++app_dbg_raw_count;
         if (app_dbg_grab_cycles == APP_GRAB_CYCLE_COUNT)
@@ -907,6 +896,7 @@ static uint8_t app_run_stage3(uint8_t batch)
     uint8_t colors[3], rings[3];
     if (!ROUTE_CAL_ONLY && !BSP_VISION_GetTaskBatch(batch, colors, rings))
     {
+        raw_grab_fault = (raw_grab_fault_t){0}; /* No pickup started for this batch. */
         app_dbg_map_stage = 82U;
         return 0U;
     }
@@ -1706,7 +1696,6 @@ static uint8_t finish_station(const wp_t *w,uint8_t *balanced)
     Motor_Stop();
     v7_returning=0U;
     v7_station_work(0);
-    v61_transit=1U;
     return result;
 }
 #endif
@@ -1715,6 +1704,10 @@ static uint8_t finish_station(const wp_t *w,uint8_t *balanced)
 void APP_MapTask(void *argument)
 {
     (void)argument;
+#if V7_LIVE_RADAR
+    /* USB 线程在等启动信号，首次规划前保持 OTG_FS 中断关闭。 */
+    v7_usb_park();
+#endif
 
     /* 1) 等定位就绪（航向基准 + OPS 编码器）。原工程在进入 chusai_run 前
           main() 已经完成 HWT101_Init + yaw_init，这里等价等这两步完成。 */
@@ -1747,14 +1740,7 @@ void APP_MapTask(void *argument)
 
     /* 3) 留出放车/松手时间 */
     app_dbg_map_stage = 3U;
-#if V7_LIVE_RADAR && !APP_STATION_TEST
-    /* Only enumerate the USB bridge in the existing placement window. */
-    if (defaultTaskHandle) (void)osThreadFlagsSet(defaultTaskHandle,V7_USB_PREPARE);
-#endif
     osDelay(NAV_START_DELAY_MS);
-#if V7_LIVE_RADAR && !APP_STATION_TEST
-    v7_usb_park();
-#endif
     if (boot_failed) {Motor_Stop();osThreadExit();return;}
 
     /* 4) 接管定位轮询，开始跑图 */
@@ -1789,7 +1775,6 @@ void APP_MapTask(void *argument)
     v614_fix_mask=0U;
 #endif
     v6_slow_route=V6_ROUTE_ONLY;
-    v61_transit=1U;
     const uint32_t began=HAL_GetTick();
     if (!stage4_stow(1U) && !stage4_stow(1U)) {
         app_dbg_map_stage=74U;
@@ -1807,7 +1792,13 @@ void APP_MapTask(void *argument)
         base_pose_delay(60U);
         v701_start_pose=(v6_arrival_t){get_x(),get_y(),ops_jiao*57.2957795f,HAL_GetTick()};
         ops_pos_reset(START_X_MM,START_Y_MM);
-        plan_next(2U);
+        /* 首次回旋也在 USB 启动前完成，规划时不再占用塔吊串口。 */
+        if (!app_sim_nav) {
+            Motor_Stop();
+            balanced=tower_travel_pose(1U);
+            if (!balanced) {app_dbg_map_stage=74U;++app_dbg_map_fail;}
+        }
+        if (!app_dbg_map_fail) start_transfer(2U,0);
     }
     /* Keep one verified tray pose across all motion until a job. */
     replan_aligned=0;
@@ -1822,16 +1813,6 @@ void APP_MapTask(void *argument)
         app_dbg_stage4_step=0U;
         app_dbg_map_idx   = (uint32_t)i + 1U;
         app_dbg_map_phase = (uint32_t)w->phase;
-
-        /* Once per transfer, including an uninterrupted sequence of
-           straights and turns. Do not swing the arm at every tile. */
-        if (!app_sim_nav && !balanced && !w->spin) {
-            Motor_Stop();
-            if (!tower_travel_pose(1U)) {
-                app_dbg_map_stage=74U;++app_dbg_map_fail;break;
-            }
-            balanced=1U;
-        }
 
         /* Collect the latest OPS sample after travel-pose verification. */
         if (i && route[i-1U].dwell && v7_station_type(route[i-1U].phase)>=4U && !V6_ROUTE_ONLY)
@@ -1906,15 +1887,18 @@ void APP_MapTask(void *argument)
             plan_from_ops(w->phase,1);
             continue;
         }
+        /* 到站立即关闭采集，再开始展开、扫码、校准、夹放和回盘确认。
+           所有工作失败分支均保持 USB 暂停。 */
+        if (w->dwell) {
 #if V7_LIVE_RADAR
-        /* The last arrival was accepted. Keep USB asleep through all
-           arm, camera and station-return operations and the next plan. */
-        if (w->dwell) v7_usb_park();
+            v7_usb_park();
 #endif
+            v61_transit=0U;
+        }
         if (V6_ROUTE_ONLY || !w->dwell) {
             if (V6_ROUTE_ONLY && w->dwell) {
                 base_pose_delay(400U);
-                v7_reset_recovery();plan_next(w->phase+1U);
+                v7_reset_recovery();start_transfer(w->phase+1U,0);
             }
             continue;
         }
@@ -1925,9 +1909,7 @@ void APP_MapTask(void *argument)
             }
             balanced=0U;
         }
-        v61_transit=0U;
         const uint8_t station_ok=app_run_station(w->phase, w->th);
-        v61_transit=1U;
         if (!station_ok)
         {
             if (w->phase != 2U) app_dbg_map_fail++;
@@ -1938,36 +1920,24 @@ void APP_MapTask(void *argument)
             /* QR motion has stopped. Align to the next leg at the live
                pose, without returning to the scan point or moving the arm. */
             v7_reset_recovery();
-            plan_from_ops(w->phase+1U,!V7_LIVE_DEPARTURE);
+            start_transfer(w->phase+1U,!V7_LIVE_DEPARTURE);
             continue;
         }
 
-        /* 阶段三单测结束时平推轴在伸出零位，仅跑图转场前收臂。 */
-        if (v7_station_type(w->phase) == 3U && !tower_qianhou_move_timed(TL_QIANHOU_STOW_DEG))
-        {
-            app_dbg_map_stage = 74U;
-            app_dbg_map_fail++;
-            break;
-        }
-        /* Go straight from the last transfer to the travel pose. Its
-           three fresh encoder pairs also cover the departure settle time. */
-        if (v7_station_type(w->phase) >= 4U) {
-            if (!app_sim_nav && !tower_travel_pose(1U)) {
+        /* 有物料的三至八阶段都已停在料盘上方，只读位置，避免重复回旋。
+           只校准模式仍需从相机位切换至行驶姿态。 */
+        if (!app_sim_nav) {
+            if (ROUTE_CAL_ONLY && v7_station_type(w->phase)==3U &&
+                !tower_qianhou_move_timed(TL_QIANHOU_STOW_DEG)) {
                 app_dbg_map_stage=74U; ++app_dbg_map_fail; break;
             }
-            balanced=!app_sim_nav;
-            app_stage4_chassis_parked = 0U;
-        }
-        else base_pose_delay(60U);
-#if V7_LIVE_DEPARTURE
-        /* Secure the travel pose before either a turn or a departure.
-           The next search uses current OPS, not a reset to this job. */
-        if (!app_sim_nav && !balanced) {
-            if (!tower_travel_pose(1U)) {
-                app_dbg_map_stage=74U;++app_dbg_map_fail;break;
+            if (!(ROUTE_CAL_ONLY ? tower_travel_pose(1U) : tower_confirm_tray_pose())) {
+                app_dbg_map_stage=74U; ++app_dbg_map_fail; break;
             }
             balanced=1U;
         }
+        app_stage4_chassis_parked=0U;
+#if V7_LIVE_DEPARTURE
         base_pose_poll();
 #else
         if (!app_sim_nav) {
@@ -1982,7 +1952,7 @@ void APP_MapTask(void *argument)
         }
 #endif
         /* Restore navigation and consume pending posts before departure. */
-        v7_reset_recovery();plan_next(w->phase+1U);
+        v7_reset_recovery();start_transfer(w->phase+1U,0);
     }
 
 #if V7_LIVE_RADAR
@@ -2233,6 +2203,14 @@ void APP_NavTask(void *argument)
             snprintf(buf1,sizeof(buf1),"page0.t1.txt=\"E118 R%u D%u\"",
                      (unsigned)v701_last_error,(unsigned)v7_leg_detail);
         }
+        else if (app_dbg_map_fail && app_dbg_map_stage==82U) {
+            snprintf(buf0,sizeof(buf0),"page0.t0.txt=\"FAULT W%lu R%u L%u\"",
+                     (unsigned long)app_dbg_map_idx, (unsigned)raw_grab_fault.reason,
+                     (unsigned)raw_grab_fault.lift);
+            snprintf(buf1,sizeof(buf1),"page0.t1.txt=\"E:82 P:%lu V%u S%u\"",
+                     (unsigned long)app_dbg_map_phase, (unsigned)raw_grab_fault.vision,
+                     (unsigned)raw_grab_fault.step);
+        }
         else if (app_dbg_map_fail) {
             snprintf(buf0,sizeof(buf0),"page0.t0.txt=\"FAULT W%lu\"",(unsigned long)app_dbg_map_idx);
             if (app_dbg_map_fail && app_dbg_map_stage==105U)
@@ -2296,6 +2274,7 @@ void APP_NavTask(void *argument)
                                  app_dbg_map_stage == 83U ? "S3 TURN" :
                                  app_dbg_map_stage == 84U ? "S3 PLACE" :
                                  app_dbg_map_stage == 87U ? "S3 RESET" :
+                                 rtf_stage3_wait_color ? "S3 CAM RETRY" :
                                  !rtf_stage3_camera_ready ? "S3 WAIT CAM" :
                                  rtf_vision_wait_state == 5U ? "S3 WAIT OPS" :
                                  rtf_stage3_pose_correcting ? "S3 POSE" :
@@ -2305,7 +2284,17 @@ void APP_NavTask(void *argument)
                                  rtf_grab_stage == 1U ? "S3 DROP" :
                                  rtf_grab_stage == 6U ? "S3 GRAB" : "S3 TRACK";
             snprintf(buf0, sizeof(buf0), "page0.t0.txt=\"S%u%s\"", (unsigned)app_dbg_map_phase, status+2);
-            if (app_dbg_map_stage == 89U)
+            if (app_dbg_map_stage == 80U && rtf_stage3_wait_color)
+            {
+                const char *why = !vis_dbg_camera_ready ? "NO HB" :
+                                  rtf_stage3_rejected ? "STALE" :
+                                  vis_stage3_wrong ? "COLOR" :
+                                  (vis_stage3_bad || vis_stage3_partial) ? "FRAME" : "NO RX";
+                snprintf(buf1, sizeof(buf1), "page0.t1.txt=\"N%u C%u %02X %s\"",
+                         (unsigned)app_dbg_grab_cycles + 1U, (unsigned)rtf_stage3_wait_color,
+                         (unsigned)vis_stage3_mode, why);
+            }
+            else if (app_dbg_map_stage == 89U)
                 snprintf(buf1, sizeof(buf1), "page0.t1.txt=\"NAV CODE:%u N:%u/3\"",
                          (unsigned)base_dbg_back_reason, (unsigned)app_dbg_grab_cycles);
             else if (app_dbg_map_stage == 85U || app_dbg_map_stage == 88U)

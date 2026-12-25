@@ -354,9 +354,13 @@ void RawTrack_LatestDelta(int16_t *dx, int16_t *dy)
 /* Stage 3: image X -> chassis lateral; image Y -> push axis.
    The chassis interface takes lateral first. Its longitudinal command is
    negative for physical forward travel on this vehicle. */
-#define S3_ZERO_TOL_DEG       10.0f
+#define S3_FRONT_HANDOFF_DEG (V7_PUSH_WORK_MIN_DEG + V7_PUSH_FRONT_WINDOW_DEG)
 #define S3_STOW_TOL_DEG        3.0f
 #define S3_FRAME_MS          250U
+#define S3_REFRESH_MS        500U
+#define S3_REQUEST_RETRY_MS  150U
+#define S3_REJOIN_MS         600U
+#define S3_MODE_RETRY_MS    1000U
 #define S3_LOST_RECOVER_MS   900U
 #define S3_COMMIT_LOST_MS   1200U
 #define S3_POSE_MS           200U
@@ -383,7 +387,10 @@ volatile uint8_t rtf_vision_wait_state, rtf_stage3_pose_correcting;
 volatile int32_t rtf_stage3_preview_deg10, rtf_stage3_camera_gyro_cdeg;
 volatile int32_t rtf_stage3_yaw_error_cdeg;
 volatile uint8_t rtf_stage3_camera_ready;
+volatile uint32_t rtf_stage3_rejected, rtf_stage3_max_gap_ms, rtf_stage3_rejoins;
+volatile uint8_t rtf_stage3_wait_color;
 volatile uint8_t rtf_lift_failure_detail;
+volatile raw_grab_fault_t raw_grab_fault;
 volatile uint8_t rtf_stage3_search_active;
 extern volatile uint8_t tower_lift_fault;
 
@@ -454,7 +461,7 @@ static float stage3_limit_speed(float encoder, float error_y)
 {
     /* At a limit, transfer only the residual travel outside push range.
        Positive image Y is toward retraction, negative chassis forward. */
-    if (encoder <= S3_ZERO_TOL_DEG && error_y < -S3_DEAD_PX)
+    if (encoder <= S3_FRONT_HANDOFF_DEG && error_y < -S3_DEAD_PX)
         return fminf(V7_PICK_FORWARD_MM_S, 0.92f * (-error_y - S3_DEAD_PX));
     if (encoder >= TL_QIANHOU_STOW_DEG - S3_STOW_TOL_DEG && error_y > S3_DEAD_PX)
         return -fminf(V7_PICK_FORWARD_MM_S, 0.92f * (error_y - S3_DEAD_PX));
@@ -478,6 +485,12 @@ static void stage3_base_stop(uint8_t *moving)
     raw_track_dbg_vf = raw_track_dbg_vy = raw_track_dbg_w = 0;
 }
 
+static uint8_t stage3_lift_diagnostic(void)
+{
+    const uint8_t read_fault = tower_grasp_read_fault;
+    return read_fault ? read_fault : tower_lift_fault;
+}
+
 static uint8_t stage3_raise(void)
 {
     tower_grasp_lift_stop();
@@ -496,7 +509,10 @@ uint8_t RawTrack_Stage3Grab(uint8_t color, uint32_t timeout_ms, uint8_t dry_run)
     uint8_t outside_frames = 0U, missing_frames = 0U;
     uint8_t returning = 0U, return_push_sent = 0U, return_base_done = 0U;
     uint8_t lift_retries = 0U;
-    uint32_t started = HAL_GetTick(), requested = started - 500U;
+    uint32_t started = HAL_GetTick(), requested = started;
+    uint32_t last_capture = started - 1U;
+    uint32_t rejoin_at = 0U, switch_at = 0U;
+    uint8_t rejoining = 0U, single = 0U, sent = 0U;
     uint32_t last_frame = started, last_target = started, last_imu = started;
     uint32_t last_encoder = started, query_at = started - 40U, preview_at = started;
     uint32_t commit_good = started, yaw_stable_since = started;
@@ -511,36 +527,50 @@ uint8_t RawTrack_Stage3Grab(uint8_t color, uint32_t timeout_ms, uint8_t dry_run)
     rtf_stage3_camera_ready = 0U;
     rtf_stage3_search_active = 0U;
     rtf_lift_failure_detail = 0U;
-    vision_stage3_new = 0U;
+    rtf_vision_wait_state = 0U;
     Motor_Stop();
+    /* Arm the new colour before the first poll. A queued IDLE/table reply
+       or an image acquired before this request cannot seed this pickup. */
+    vision_stage3_new = 0U;
+    rtf_stage3_rejected = rtf_stage3_max_gap_ms = rtf_stage3_rejoins = 0U;
+    rtf_stage3_wait_color = 0U;
 
 retry_capture:
+    tower_grasp_read_fault = 0U;
     for (;;)
     {
         base_pose_delay(20U);
-        uint32_t now = HAL_GetTick();
-        if (timeout_ms && now - started >= timeout_ms) { rtf_grab_abort_reason = 3U; break; }
-        BSP_VISION_Poll();
-        if (now-started>2600U && now-last_frame>2200U && lift_state!=1U) {
-            rtf_grab_abort_reason=3U;break;
-        }
-        if (now - requested >= 500U)
+        if (!sent)
         {
+            requested = HAL_GetTick();
+            last_capture = requested - 1U;
             BSP_VISION_RequestStage3(color);
-            requested = now;
-            ++raw_track_dbg_retries;
+            sent = 1U;
         }
+        BSP_VISION_Poll();
+        uint32_t now = HAL_GetTick();
+        /* The mailbox may already contain the first good frame after a
+           blocked read. Check its acquisition time before testing the gap. */
         const uint8_t fresh = vision_stage3_new &&
-                              HAL_GetTick() - vision_stage3_capture_ms <= S3_FRAME_MS &&
-                              (!obs.count || (int32_t)(vision_stage3_capture_ms -
-                                              obs.sample[obs.count-1U].ms) > 0);
+                              now - vision_stage3_capture_ms <= S3_FRAME_MS &&
+                              (int32_t)(vision_stage3_capture_ms - last_capture) > 0;
+        if (vision_stage3_new && !fresh) ++rtf_stage3_rejected;
         vision_stage3_new = 0U;
         if (fresh)
         {
             const uint32_t received = vision_stage3_rx_ms;
-            now = HAL_GetTick();
-            if (received - last_frame > S3_FRAME_MS) missing_frames = 0U;
+            const uint32_t gap = received - last_frame;
+            if (gap > rtf_stage3_max_gap_ms) rtf_stage3_max_gap_ms = gap;
+            if (gap > S3_FRAME_MS || vision_stage3_capture_ms - last_capture > S3_FRAME_MS)
+            {
+                missing_frames = capture_frames = obs.count = 0U;
+                camera_valid = 0U;
+            }
+            last_capture = vision_stage3_capture_ms;
             last_frame = received;
+            if (rejoining) started += now - rejoin_at;
+            rejoining = 0U;
+            rtf_stage3_wait_color = 0U;
             ++raw_track_dbg_frames;
             if (vision_stage3_gyro_valid)
             {
@@ -576,6 +606,55 @@ retry_capture:
                 obs.count = 0U;
                 capture_frames = 0U;
             }
+        }
+
+        /* Lost stream and missing target are different. Only the former
+           suspends the tracking budget. Neither creates a new observation. */
+        const uint32_t silence = now - last_frame;
+        if (!rejoining && silence >= S3_REJOIN_MS && lift_state != 1U)
+        {
+            rejoining = 1U;
+            rejoin_at = now;
+            switch_at = now - S3_MODE_RETRY_MS;
+            rtf_stage3_wait_color = color;
+            ++rtf_stage3_rejoins;
+        }
+        if (!rejoining && now - started >= timeout_ms)
+        {
+            rtf_grab_abort_reason = 3U;
+            break;
+        }
+        const uint32_t period = (!raw_track_dbg_frames || silence >= S3_FRAME_MS) ?
+                                S3_REQUEST_RETRY_MS : S3_REFRESH_MS;
+        if (now - requested >= period)
+        {
+            /* Try the original 11-byte target+gyro reply, then alternate
+               with 0x11 only while silent. No IDLE or mode reset mid-grab. */
+            if (rejoining && now - switch_at >= S3_MODE_RETRY_MS)
+            {
+                single = !single;
+                switch_at = now;
+            }
+            if (single) BSP_VISION_RequestStage3Single(color);
+            else BSP_VISION_RequestStage3(color);
+            requested = HAL_GetTick();
+            ++raw_track_dbg_retries;
+            now = requested;
+        }
+        if (rejoining && lift_state == 0U)
+        {
+            /* No commands from stale pixels. Stop once, then leave USART3
+               quiet until vision returns and read the push encoder anew. */
+            stage3_base_stop(&moving);
+            if (push_moving) tower_qianhou_stop();
+            push_moving = returning = return_push_sent = return_base_done = 0U;
+            camera_valid = target_visible = encoder_valid = correcting = 0U;
+            obs.count = capture_frames = missing_frames = outside_frames = 0U;
+            rtf_stage3_search_active = rtf_stage3_pose_correcting = 0U;
+            rtf_stage3_camera_ready = 0U;
+            rtf_vision_wait_state = 6U;
+            vf = vl = 0.0f;
+            continue;
         }
 
         /* Encoder-confirmed final depth immediately triggers the gripper;
@@ -615,7 +694,14 @@ retry_capture:
                 const uint8_t ok = (!dry_run && CLAW_TX_ONLY) ?
                     tower_grasp_raise_held() : tower_grasp_recover_to_top();
                 rtf_grab_stage = ok ? 3U : 5U;
-                if (!ok) rtf_grab_abort_reason = 1U;
+                if (!ok)
+                {
+                    rtf_grab_abort_reason = 1U;
+                    raw_grab_fault = (raw_grab_fault_t){
+                        1U, stage3_lift_diagnostic(),
+                        rtf_vision_wait_state, lift_state
+                    };
+                }
                 BSP_VISION_Idle();
                 return ok;
             }
@@ -649,7 +735,7 @@ retry_capture:
         const uint8_t imu_ready = camera_valid && now - last_imu <= S3_IMU_MS;
         rtf_stage3_camera_ready = imu_ready;
         const uint8_t position_ready = encoder_valid && now - last_encoder <= S3_POSE_MS;
-        const uint8_t frame_ready = target_visible && now - last_frame <= S3_FRAME_MS;
+        const uint8_t frame_ready = target_visible && now - last_capture <= S3_FRAME_MS;
         if (pose_valid && imu_ready)
         {
             if (fabsf(error) >= S3_YAW_ENTER_RAD)
@@ -765,7 +851,7 @@ retry_capture:
         raw_track_dbg_vf = (int32_t)limit_speed;
         raw_track_dbg_vy = (int32_t)lateral;
         raw_track_dbg_w = 0;
-        raw_track_dbg_ext_sat = fabsf(push) <= S3_ZERO_TOL_DEG ? 1U :
+        raw_track_dbg_ext_sat = push <= S3_FRONT_HANDOFF_DEG ? 1U :
                                 fabsf(push - TL_QIANHOU_STOW_DEG) <= S3_STOW_TOL_DEG ? 2U : 0U;
         /* Keep the original 8.33..60 ms envelope. At 600 mm/s² this
            gives the original 5..36 mm/s change on each fresh image. */
@@ -779,11 +865,13 @@ retry_capture:
         }
         base_track_control(vf,vl);
         moving=1U;
+        /* A measured overshoot must not become a new sub-limit setpoint,
+           even on a centred frame or immediately after reacquisition. */
         if (ey != 0.0f)
-            push_goal = clampf(push_goal + clampf(0.20f * ey, -7.6f, 7.6f),
-                               0.0f, TL_QIANHOU_STOW_DEG);
+            push_goal += clampf(0.20f * ey, -7.6f, 7.6f);
         else
             push_goal = push;
+        push_goal = clampf(push_goal, V7_PUSH_WORK_MIN_DEG, TL_QIANHOU_STOW_DEG);
         if (fabsf(push_goal - last_push_command) >= 0.4f)
         {
             if (!tower_track_push_position(push_goal)) { rtf_grab_abort_reason=4U; break; }
@@ -826,10 +914,12 @@ retry_capture:
         }
     }
     stage3_base_stop(&moving);
+    rtf_stage3_wait_color = 0U;
     rtf_stage3_search_active = 0U;
     if (push_moving) tower_qianhou_stop();
     if (rtf_grab_abort_reason == 1U)
         rtf_lift_failure_detail = tower_lift_fault;
+    const uint8_t abort_lift = stage3_lift_diagnostic();
     const uint8_t recovered = lift_state == 0U ||
         (lift_state != 6U && stage3_raise());
     if (rtf_grab_abort_reason == 1U && recovered &&
@@ -844,6 +934,13 @@ retry_capture:
         base_pose_delay(100U);
         goto retry_capture;
     }
+    /* An automatic raise can reset tower_lift_fault. Preserve the original
+       motor detail for a failed lift. No additional motor or camera queries. */
+    raw_grab_fault = (raw_grab_fault_t){
+        rtf_grab_abort_reason,
+        abort_lift ? abort_lift : stage3_lift_diagnostic(),
+        rtf_vision_wait_state, lift_state
+    };
     rtf_grab_stage = 5U;
     BSP_VISION_Idle();
     return 0U;

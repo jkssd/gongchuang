@@ -90,6 +90,10 @@ volatile uint8_t vis_dbg_raw_requested_color = 0U;
 volatile uint8_t vis_dbg_raw_reply_color = 0U;
 volatile uint32_t vis_dbg_raw_color_rejects = 0U;
 static uint8_t raw_expected_color = 0U;
+static uint32_t stage3_tx_at, stage3_byte_at;
+static uint8_t stage3_tx_valid;
+volatile uint32_t vis_stage3_partial, vis_stage3_bad, vis_stage3_wrong;
+volatile uint8_t vis_stage3_mode;
 volatile uint8_t vision_raw_aux_prediction = 0;
 volatile uint8_t vision_qr_new = 0;
 volatile uint8_t vision_scan_new = 0;
@@ -249,6 +253,18 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
     if (huart->Instance != UART4) return;
 
     b = rx_byte;
+    if (vision_command_mode == VIS_STAGE3_OBJECTS || vision_command_mode == VIS_STAGE3)
+    {
+        /* At 115200 the complete 28-byte reply takes 2.43 ms. A truncated
+           packet must not swallow the next frame header after a long gap. */
+        const uint32_t stamp = HAL_GetTick();
+        if (rx_len && stamp - stage3_byte_at >= 5U)
+        {
+            rx_len = 0U;
+            ++vis_stage3_partial;
+        }
+        stage3_byte_at = stamp;
+    }
 
     if (rx_len == 0)
     {
@@ -374,7 +390,12 @@ void BSP_VISION_Poll(void)
 
     sum = 0;
     for (i = 1; i < n - 2; i++) sum += frame[i];
-    if (sum != frame[n - 2]) { vis_dbg_rx_bad++; return; }
+    if (sum != frame[n - 2])
+    {
+        if (frame[1] == VIS_STAGE3 || frame[1] == VIS_STAGE3_OBJECTS) ++vis_stage3_bad;
+        ++vis_dbg_rx_bad;
+        return;
+    }
 
     /* 记录最近一帧原始内容，供 ST-LINK 对照 MaixCAM 实发内容 */
     vis_dbg_rx_frame++;
@@ -478,7 +499,7 @@ void BSP_VISION_Poll(void)
     else if (frame[1] == VIS_STAGE3 && n == VIS_STAGE3_LEN)
     {
         const uint8_t color = frame[2] >> 5;
-        if (raw_expected_color != color) return;
+        if (raw_expected_color != color) { ++vis_stage3_wrong; return; }
         vision_stage3_count = 0U;
         vision_stage3_rx_ms = rx_ms;
         vision_stage3_capture_ms = rx_ms;
@@ -493,7 +514,8 @@ void BSP_VISION_Poll(void)
     {
         const uint8_t color = frame[2] >> 5;
         const uint8_t count = frame[7];
-        if (raw_expected_color != color || count > VISION_STAGE3_OBJECTS) return;
+        if (raw_expected_color != color) { ++vis_stage3_wrong; return; }
+        if (count > VISION_STAGE3_OBJECTS) return;
         const uint8_t found = frame[2] & 1U;
         if (found && (!count || frame[8] != color)) return;
         for (i = 0U; i < count; ++i)
@@ -641,6 +663,12 @@ static void vision_flush_command(void)
 
     uint8_t frame[5] = {VIS_HEAD, mode, target, (uint8_t)(VIS_HEAD + mode + target), VIS_TAIL};
     if (!vision_tx_packet(frame, sizeof(frame), 100U)) vision_command_pending = 1U;
+    else if (mode == VIS_STAGE3_OBJECTS || mode == VIS_STAGE3)
+    {
+        stage3_tx_at = HAL_GetTick();
+        stage3_tx_valid = 1U;
+    }
+    else stage3_tx_valid = 0U;
 }
 
 static void vision_send_cmd(uint8_t mode, uint8_t target)
@@ -750,12 +778,31 @@ void BSP_VISION_RawWatchV(uint8_t color)
     vision_send_cmd(VIS_RAWV, color);
 }
 
-void BSP_VISION_RequestStage3(uint8_t color)
+static void request_pickup(uint8_t color, uint8_t mode)
 {
     if (color < 1U || color > 6U) return;
-    if (raw_expected_color != color) vision_stage3_new = 0U;
+    if (raw_expected_color != color)
+    {
+        vision_stage3_new = 0U;
+        vis_stage3_partial = vis_stage3_bad = vis_stage3_wrong = 0U;
+        stage3_tx_valid = 0U;
+    }
+    /* The first READY after reconnection already flushes the queued
+       command. Do not immediately send a second command in the same tick. */
+    if (stage3_tx_valid && HAL_GetTick() - stage3_tx_at < 120U) return;
     raw_expected_color = color;
-    vision_send_cmd(VIS_STAGE3_OBJECTS, color);
+    vis_stage3_mode = mode;
+    vision_send_cmd(mode, color);
+}
+
+void BSP_VISION_RequestStage3(uint8_t color)
+{
+    request_pickup(color, VIS_STAGE3_OBJECTS);
+}
+
+void BSP_VISION_RequestStage3Single(uint8_t color)
+{
+    request_pickup(color, VIS_STAGE3);
 }
 
 /* 最近一帧是否带帧间运动量 */
@@ -770,6 +817,7 @@ void BSP_VISION_Idle(void)
     requested_ring_mode = 0U;
     /* 模式 0 = 空闲，对应原工程 visual_idle()；扫完必须发，否则 MaixCAM 一直扫 */
     vision_send_cmd(0x00, 0x00);
+    vis_stage3_mode = 0U;
     BSP_VISION_ExpectRawColor(0U);
     vis_dbg_raw_requested_color = 0U;
     vis_dbg_tx_idle++;

@@ -27,15 +27,14 @@ void v7_lidar_new_leg(void);
 void v7_lidar_frame(unsigned port,const link_message_t *m,uint32_t now);
 void v7_lidar_mount(unsigned port,int u,int v);
 void v7_lidar_step(uint32_t now,float x,float y,float yaw);
+int v7_lidar_plan_ready(uint32_t now);
 void v7_lidar_sync(void);
-int v7_lidar_corner_clear(float signed_radius,int turn,uint32_t now);
 void v7_lidar_front(float ux,float uy,float remaining,uint32_t now);
 typedef struct {float x,y,yaw;} V7PoseDelta;
 int v7_lidar_fix(uint32_t now,uint32_t leg_start,V7PoseDelta *delta);
 float v7_lidar_speed(float ux,float uy,uint32_t now);
 #else
 #define v7_lidar_sync() ((void)0)
-#define v7_lidar_corner_clear(r,turn,now) (0)
 #define v7_lidar_front(ux,uy,rem,now) ((void)0)
 #define v7_lidar_speed(ux,uy,now) (0.f)
 #endif

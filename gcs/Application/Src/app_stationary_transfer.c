@@ -145,7 +145,7 @@ static uint8_t move_lift_poll(float degrees, const transfer_motion_t *motion,
                               void (*poll)(int32_t, void *), void *context)
 {
     app_dbg_transfer_axis_target = degrees;
-    if (tower_lift_move_calibrated_with_poll(degrees, motion->tower.rpm, poll, context))
+    if (tower_lift_move_calibrated_with_poll(degrees, motion->tower.lift.rpm, poll, context))
         return 1U;
     app_dbg_transfer_fault = TOWER_AXIS_ADDR_SHENG;
     app_dbg_transfer_axis_actual = tower_axis_read_deg(TOWER_AXIS_ADDR_SHENG);
@@ -229,7 +229,7 @@ static uint8_t wait_axis(uint8_t addr, float target, float tolerance)
    Only explicit tray moves can exceed the ring/stow command limit. */
 static float planar_push_target(float q, uint8_t to_tray)
 {
-    return to_tray ? TL_TRAY_PUSH_DEG : limit(q, TL_QIANHOU_HOME_DEG, TL_QIANHOU_STOW_DEG);
+    return to_tray ? TL_TRAY_PUSH_DEG : limit(q, V7_PUSH_WORK_MIN_DEG, TL_QIANHOU_STOW_DEG);
 }
 
 static uint8_t send_planar(float d, float q, const transfer_motion_t *motion, uint8_t to_tray)
@@ -238,10 +238,10 @@ static uint8_t send_planar(float d, float q, const transfer_motion_t *motion, ui
     /* Motor direction and 5x rotation scale match tower_dizuo_tongshi(). */
     const ttl_position_command_t commands[2] = {
         {TOWER_AXIS_ADDR_DIZUO, d >= 0.0f,
-         motion->tower.rpm,
-         motion->tower.acceleration, TL_DIZUO_FEN * TL_DIZUO_CHILUN * fabsf(d), true},
-        {TOWER_AXIS_ADDR_QIANHOU, 0U, motion->tower.rpm,
-         motion->tower.acceleration, q, true}
+         motion->tower.rotate.rpm,
+         motion->tower.rotate.acceleration, TL_DIZUO_FEN * TL_DIZUO_CHILUN * fabsf(d), true},
+        {TOWER_AXIS_ADDR_QIANHOU, 0U, motion->tower.push.rpm,
+         motion->tower.push.acceleration, q, true}
     };
     return TTL_EmmV5_SendPositionBatch(commands, 2U);
 }
@@ -298,7 +298,7 @@ static uint8_t correct_planar(const transfer_pose_t *nominal, float *d, float *q
     const float next_d = limit(*d + limit(-0.07066f * x + 0.00106f * y, -1.0f, 1.0f),
                                nominal->d - 6.0f, nominal->d + 6.0f);
     const float next_q = limit(*q + limit(-0.17027f * x + 0.75558f * y, -8.0f, 8.0f),
-                               fmaxf(0.0f, nominal->q - 36.0f),
+                               fmaxf(V7_PUSH_WORK_MIN_DEG, nominal->q - 36.0f),
                                fminf(TL_QIANHOU_STOW_DEG, nominal->q + 36.0f));
     if (fabsf(next_d - *d) < 0.1f && fabsf(next_q - *q) < 0.5f)
     {
@@ -454,7 +454,7 @@ static uint8_t lower_and_align_place(const transfer_pose_t *nominal, uint8_t rin
     BSP_VISION_Poll();
     vision_ring_new = 0U;
     collect_place_frame(-999999, &history);
-    if (!tower_lift_move_calibrated_with_poll(nominal->s, motion->tower.rpm, collect_place_frame, &history))
+    if (!tower_lift_move_calibrated_with_poll(nominal->s, motion->tower.lift.rpm, collect_place_frame, &history))
     {
         app_dbg_transfer_fault = TOWER_AXIS_ADDR_SHENG;
         app_dbg_transfer_axis_actual = tower_axis_read_deg(TOWER_AXIS_ADDR_SHENG);
@@ -786,7 +786,7 @@ static uint8_t run_transfer(const uint8_t colors[3], const uint8_t rings[3],
     }
     app_dbg_transfer_step = 4U;
     BSP_VISION_Idle();
-    if (!move_planar(initial.d, limit(initial.q, 0.0f, TL_QIANHOU_STOW_DEG), motion, 0U) ||
+    if (!move_planar(initial.d, planar_push_target(initial.q, 0U), motion, 0U) ||
         !move_lift(fmaxf(0.0f, initial.s), motion))
         goto failed;
     app_dbg_transfer_step = 3U;
@@ -827,7 +827,7 @@ static uint8_t fixed_lift_check(float degrees, void (*poll)(int32_t, void *), vo
     const int32_t target = (int32_t)lroundf(-degrees * (65536.0f / 360.0f));
     uint8_t retried = 0U;
     app_dbg_transfer_axis_target = degrees;
-    const uint16_t rpm = fixed_motion.tower.rpm;
+    const uint16_t rpm = fixed_motion.tower.lift.rpm;
     while (recovering || !tower_lift_move_monitored(degrees, rpm, poll, context,
                                                     transfer_position))
     {
@@ -1124,8 +1124,10 @@ uint8_t APP_StationaryTransfer_RunFixed(const uint8_t colors[3], const uint8_t r
     }
     app_dbg_transfer_step = 4U;
     BSP_VISION_Idle();
-    /* Full runs go directly to the verified travel pose in MapTask.
-       Standalone tests still finish at the camera's home position. */
+    /* 四、七取回最后一件时已在盘上。五、八放完后从环位直接到盘上，
+       不经相机零位。独立单测继续使用原来的结束姿态。 */
+    if (travel_next && !retrieve &&
+        !fixed_planar(pick.d, pick.q, 1U, 0U, &fixed_motion)) goto failed;
     if (!travel_next && (!fixed_send(initial.d, initial.q, 0U, &fixed_motion) ||
         !wait_axis(TOWER_AXIS_ADDR_DIZUO, initial.d, PLACE_COARSE_D_DEG) ||
         !wait_axis(TOWER_AXIS_ADDR_QIANHOU, initial.q, PLACE_COARSE_Q_DEG))) goto failed;

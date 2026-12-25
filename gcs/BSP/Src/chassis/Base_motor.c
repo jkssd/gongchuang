@@ -11,9 +11,6 @@
 
 uint8_t v6_slow_route, v61_transit;
 volatile unsigned v7_drive_axis;
-volatile float v7_corner_radius;
-volatile uint32_t v7_bend_count, v7_bend_interrupted;
-volatile int v7_bend_last_zone=-1;
 float v7_track_offset;
 volatile uint8_t v613_nav_reason;
 static void back_motion_poll(void);
@@ -77,7 +74,7 @@ static void car_vel_out(float vx, float vy, float wr, uint8_t ramp, uint8_t acc)
     return;
 #endif
     /* Only a commanded bay diagonal may use the left/right rollers.
-       Pure fore/aft and rolling turns always mix as left/right pairs. */
+       Fore/aft motion and pivot turns mix as left/right pairs. */
     if (v61_transit && v7_drive_axis!=V7_LAUNCH) vy=0.f;
     float r = wr * wheel_base;
     float wheel[4] = {vx - vy - r, vx + vy + r, vx + vy - r, vx - vy + r};
@@ -680,8 +677,6 @@ uint8_t turn_to_head(float target)
     }
     target = ang_norm(target);
     const float spin_limit = v6_slow_route ? V7_SLOW_RAD_S : TURN_WMAX;
-    const int corner=v7_zone(ops_x,ops_y);
-    int rolling=0;
     uint32_t t0 = HAL_GetTick();
     uint8_t ok = 0;
     float head = head_deg, err = 0.0f, gyro = 0.0f;
@@ -720,20 +715,8 @@ uint8_t turn_to_head(float target)
         float limit=trim?fminf(.55f,spin_limit):spin_limit;
         w=fmaxf(-limit,fminf(limit,w));
 
-        /* Roll only through a validated outer elbow. Loss of coverage
-           finishes this turn in place; no side velocity and no re-arming. */
-        if (v7_corner_radius!=0.f) {
-            if (!v61_transit || v7_zone(ops_x,ops_y)!=corner ||
-                !v7_lidar_corner_clear(v7_corner_radius,0,HAL_GetTick())) {
-                v7_corner_radius=0.f;
-                if (rolling) ++v7_bend_interrupted;
-            } else if (!rolling && w!=0.f) {
-                rolling=1;
-                v7_bend_last_zone=corner;
-                ++v7_bend_count;
-            }
-        }
-        car_vel_out(v7_corner_radius*fabsf(w),0.f,w,0,drive_acc);
+        /* 原地转向只输出角速度，不叠加前后或侧向速度。 */
+        car_vel_out(0.f,0.f,w,0,drive_acc);
     }
 
     // 6. 到角度、超时、反馈失效都从这里急停；记账保留最后实测角度。
@@ -1066,13 +1049,6 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
     uint32_t last_progress=t0;
     best_rem=len;
     const uint32_t initial_epoch=ops_discontinuities();
-    /* MapTask supplies a signed approach distance only for a real elbow.
-       Select the tangent in the final part of the corner cell, never at
-       the beginning of a merged multi-cell straight. */
-    float cut=0.f;
-    int consider=endpoint && !launch && fabsf(zhuan_r)==V7_BEND_MM;
-    float sign_radius=copysignf(V7_BEND_MM,ux*cosf(thdeg*pi/180.f)+uy*sinf(thdeg*pi/180.f));
-    int side=zhuan_r>0.f?1:-1;
 
     // ==================== 2. 每拍梯形速度、横向P和角度PD ====================
     while (1)
@@ -1140,17 +1116,6 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
                 v613_nav_reason=NAV_INVALID; failed=1U; break;
             }
         }
-        /* A scan can finish between control ticks. Re-evaluate throughout
-           the approach window. Never start cutting late or after a veto. */
-        if (cut) {
-            if (!v7_lidar_corner_clear(sign_radius,side,now)) cut=0.f;
-        } else if (consider && rem<=110.f && rem>60.f &&
-                   v7_zone(ops_x,ops_y)==v7_zone(tx,ty) &&
-                   v7_lidar_corner_clear(sign_radius,side,now)) {
-            consider=0;
-            cut=V7_BEND_MM;
-        }
-        rem-=cut;
         if (move && !at_line && rem>stop_mm) {
             if (rem < best_rem-3.f) { best_rem=rem; last_progress=now; }
             else if (now-last_progress>=650U) { v613_nav_reason=NAV_NO_PROGRESS; failed=1U; break; }

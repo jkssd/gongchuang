@@ -113,6 +113,10 @@ extern volatile uint32_t vis_dbg_raw_color_rejects;
 /* 请求追踪指定颜色，并要求回传帧间运动量（13 字节帧：dx,dy,du,dv） */
 void BSP_VISION_RawWatchV(uint8_t color);
 void BSP_VISION_RequestStage3(uint8_t color);
+/* 原有 0x0F 单目标协议，仅在追料断流时使用，保留目标偏差和陀螺仪。 */
+void BSP_VISION_RequestStage3Single(uint8_t color);
+extern volatile uint32_t vis_stage3_partial, vis_stage3_bad, vis_stage3_wrong;
+extern volatile uint8_t vis_stage3_mode, vis_dbg_camera_ready;
 extern uint8_t vision_stage3_new, vision_stage3_found, vision_stage3_gyro_valid;
 extern int16_t vision_stage3_dx, vision_stage3_dy;
 extern uint16_t vision_stage3_gyro_cdeg_s;

@@ -107,10 +107,13 @@ uint8_t tower_lift_move_monitored(float degrees, uint16_t rpm,
                                   void (*poll)(int32_t, void *), void *context,
                                   tower_position_reader_t read_position);
 extern volatile uint8_t tower_lift_fault;
+/* E82 display only. Never used to decide whether to move or retry. */
+extern volatile uint8_t tower_grasp_read_fault;
 uint8_t tower_test_fixed_grasp_drop(void);
 uint8_t tower_test_return_to_top(void);
 extern volatile uint8_t tower_place_turn_state;
 uint8_t tower_travel_pose(uint8_t tray);
+uint8_t tower_confirm_tray_pose(void);
 uint8_t tower_place_turn_and_retract(void);
 uint8_t tower_place_lower(void);
 uint8_t tower_place_return_to_zero(void);

@@ -26,6 +26,6 @@ void v7_usb_in_nak(uint8_t channel);
 #endif
 #define V7_USB_PREPARE 1U
 void v7_usb_park(void);
-void v7_usb_drive(unsigned axis);
+uint32_t v7_usb_begin_plan(void);
 void v7_usb_radar_run(void) __attribute__((noreturn));
 #endif

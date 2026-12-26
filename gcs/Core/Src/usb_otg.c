@@ -46,7 +46,12 @@ void MX_USB_OTG_FS_HCD_Init(void)
   hhcd_USB_OTG_FS.Init.Sof_enable = DISABLE;
   if (HAL_HCD_Init(&hhcd_USB_OTG_FS) != HAL_OK)
   {
+#if defined(V7_USB_PACED_IN)
+    /* The background host owns retries. Do not abort a running station. */
+    return;
+#else
     Error_Handler();
+#endif
   }
   /* USER CODE BEGIN USB_OTG_FS_Init 2 */
 
@@ -80,7 +85,7 @@ void HAL_HCD_MspInit(HCD_HandleTypeDef* hcdHandle)
     __HAL_RCC_USB_OTG_FS_CLK_ENABLE();
 
     /* USB_OTG_FS interrupt Init */
-    HAL_NVIC_SetPriority(OTG_FS_IRQn, 5, 0);
+    HAL_NVIC_SetPriority(OTG_FS_IRQn, 6, 0);
     HAL_NVIC_EnableIRQ(OTG_FS_IRQn);
   /* USER CODE BEGIN USB_OTG_FS_MspInit 1 */
 

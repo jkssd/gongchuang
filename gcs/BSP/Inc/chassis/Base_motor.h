@@ -26,7 +26,7 @@ void    Motor_SoftStop(void);    // 4轮软停：发0速+soft_stop_acc斜坡滑�
 /* ===== 陀螺仪闭环（上电先 yaw_init() 采基准再用） ===== */
 void    yaw_init(void);          // 上电静置后调一次：采20次平均当基准
 uint8_t is_yaw_ready(void);      // 1=航向基准已建立，可用于导航/定位
-float   get_yaw_rel(void);       // 读当前相对角度：相对上电基准转了多少度（左转正，-180~180）
+float   get_yaw_rel(void);       // 相对原跑图车头的角度（左转正，-180~180），双雷达扫转后归零
 // 主循环定位服务：共用5ms航向读取限频，禁止从中断调用；延时按实际经过时间计时。
 void    base_pose_poll(void);
 void    base_pose_delay(uint32_t ms); // 运动/停稳等待期间持续解算；yaw_init完成前退回普通HAL_Delay
@@ -37,6 +37,8 @@ uint8_t get_yaw_rate(float *rate_rad_s);
 #define YAW_RATE_STALE_MS  100U     // 超过此时间没有成功读取，停用角速度D
 // 原地转到场地绝对角度：一个角度PD环，不追XY；1=进入角度范围，0=反馈失效或超时，均已急停。
 uint8_t turn_to_head(float head);
+void    base_scan_reference(void);      // 静止采样后、首次 OPS 锚定前设置摆放偏角
+uint8_t base_scan_turn(float target);   // 原地转到跑图基准，再将相对角归零
 
 void    set_pos(float x, float y, float hdeg);  //车头朝向(0右/90上/180左/270下)
 void    base_record_head(float hdeg);          // 只同步车头记账；不重设OPS坐标、不解除定位故障

@@ -508,11 +508,12 @@ uint8_t RawTrack_Stage3Grab(uint8_t color, uint32_t timeout_ms, uint8_t dry_run)
     uint8_t target_visible = 0U, camera_valid = 0U, encoder_valid = 0U;
     uint8_t outside_frames = 0U, missing_frames = 0U;
     uint8_t returning = 0U, return_push_sent = 0U, return_base_done = 0U;
-    uint8_t lift_retries = 0U;
+    uint8_t lift_retries = 0U, depth_ready = 0U;
+    uint32_t descent_started = 0U;
     uint32_t started = HAL_GetTick(), requested = started;
     uint32_t last_capture = started - 1U;
-    uint32_t rejoin_at = 0U, switch_at = 0U;
-    uint8_t rejoining = 0U, single = 0U, sent = 0U;
+    uint32_t switch_at = 0U;
+    uint8_t rejoining = 0U, single = 0U;
     uint32_t last_frame = started, last_target = started, last_imu = started;
     uint32_t last_encoder = started, query_at = started - 40U, preview_at = started;
     uint32_t commit_good = started, yaw_stable_since = started;
@@ -534,19 +535,16 @@ uint8_t RawTrack_Stage3Grab(uint8_t color, uint32_t timeout_ms, uint8_t dry_run)
     vision_stage3_new = 0U;
     rtf_stage3_rejected = rtf_stage3_max_gap_ms = rtf_stage3_rejoins = 0U;
     rtf_stage3_wait_color = 0U;
+    /* Request the colour immediately at camera home, before the first tick. */
+    requested = HAL_GetTick();
+    last_capture = requested - 1U;
+    BSP_VISION_RequestStage3(color);
 
 retry_capture:
     tower_grasp_read_fault = 0U;
     for (;;)
     {
         base_pose_delay(20U);
-        if (!sent)
-        {
-            requested = HAL_GetTick();
-            last_capture = requested - 1U;
-            BSP_VISION_RequestStage3(color);
-            sent = 1U;
-        }
         BSP_VISION_Poll();
         uint32_t now = HAL_GetTick();
         /* The mailbox may already contain the first good frame after a
@@ -556,6 +554,7 @@ retry_capture:
                               (int32_t)(vision_stage3_capture_ms - last_capture) > 0;
         if (vision_stage3_new && !fresh) ++rtf_stage3_rejected;
         vision_stage3_new = 0U;
+        uint8_t gap_during_drop = 0U;
         if (fresh)
         {
             const uint32_t received = vision_stage3_rx_ms;
@@ -565,10 +564,11 @@ retry_capture:
             {
                 missing_frames = capture_frames = obs.count = 0U;
                 camera_valid = 0U;
+                gap_during_drop = lift_state == 1U || lift_state == 7U;
             }
             last_capture = vision_stage3_capture_ms;
             last_frame = received;
-            if (rejoining) started += now - rejoin_at;
+            if (rejoining) started = now;
             rejoining = 0U;
             rtf_stage3_wait_color = 0U;
             ++raw_track_dbg_frames;
@@ -608,18 +608,19 @@ retry_capture:
             }
         }
 
-        /* Lost stream and missing target are different. Only the former
-           suspends the tracking budget. Neither creates a new observation. */
+        /* A valid empty image still uses the original return-to-search logic.
+           Wait for the requested colour without spending its tracking budget. */
         const uint32_t silence = now - last_frame;
-        if (!rejoining && silence >= S3_REJOIN_MS && lift_state != 1U)
+        if (fresh && !target_visible) started = now;
+        if (!rejoining && (silence >= S3_REJOIN_MS || gap_during_drop ||
+            (lift_state && now-last_capture > S3_FRAME_MS)))
         {
             rejoining = 1U;
-            rejoin_at = now;
             switch_at = now - S3_MODE_RETRY_MS;
             rtf_stage3_wait_color = color;
             ++rtf_stage3_rejoins;
         }
-        if (!rejoining && now - started >= timeout_ms)
+        if (!rejoining && target_visible && now-last_capture <= S3_FRAME_MS && now - started >= timeout_ms)
         {
             rtf_grab_abort_reason = 3U;
             break;
@@ -641,13 +642,21 @@ retry_capture:
             ++raw_track_dbg_retries;
             now = requested;
         }
-        if (rejoining && lift_state == 0U)
+        if (rejoining)
         {
             /* No commands from stale pixels. Stop once, then leave USART3
                quiet until vision returns and read the push encoder anew. */
             stage3_base_stop(&moving);
             if (push_moving) tower_qianhou_stop();
             push_moving = returning = return_push_sent = return_base_done = 0U;
+            if (lift_state) {
+                /* A lowered claw can hide the target. Cancel this descent
+                   once and restore the camera view before reacquisition. */
+                if (!stage3_raise()) { rtf_grab_abort_reason = 1U; break; }
+                lift_state = rtf_grab_stage = 0U;
+                last_capture = HAL_GetTick();
+                vision_stage3_new = 0U;
+            }
             camera_valid = target_visible = encoder_valid = correcting = 0U;
             obs.count = capture_frames = missing_frames = outside_frames = 0U;
             rtf_stage3_search_active = rtf_stage3_pose_correcting = 0U;
@@ -657,18 +666,17 @@ retry_capture:
             continue;
         }
 
-        /* Encoder-confirmed final depth immediately triggers the gripper;
-           any contradictory fresh detection is evaluated before polling. */
+        /* Depth and a current camera stream are both required. A normal
+           live image may be partly obscured by the descending claw. */
         if (lift_state == 1U)
         {
             const uint8_t attitude_shift = ops_is_ready() &&
                 fabsf(remainderf(heading - ops_jiao, 6.2831853f)) > S3_YAW_ENTER_RAD;
             const uint8_t contradicted = outside_frames >= 2U || attitude_shift;
-            /* Check final depth before rejecting a vision gap: the descending
-               claw can hide an otherwise aligned target from the camera. */
-            const int8_t arrived = contradicted ? 0 : tower_grasp_final_lift_poll();
+            /* A completed position transaction is consumed exactly once. */
+            const int8_t arrived = contradicted ? 0 : depth_ready ? 1 : tower_grasp_final_lift_poll();
             if (arrived < 0) { rtf_grab_abort_reason = 1U; break; }
-            if (contradicted || (!arrived && now - commit_good >= S3_COMMIT_LOST_MS))
+            if (contradicted || now - commit_good >= S3_COMMIT_LOST_MS)
             {
                 rtf_grab_abort_reason = attitude_shift ? 4U : 2U;
                 stage3_base_stop(&moving);
@@ -681,6 +689,13 @@ retry_capture:
             }
             if (arrived > 0)
             {
+                depth_ready = 1U;
+                if (!fresh || (int32_t)(last_capture - descent_started) < 0 ||
+                    outside_frames || HAL_GetTick()-last_capture > S3_FRAME_MS) {
+                    stage3_base_stop(&moving);
+                    if (push_moving) { tower_qianhou_stop(); push_moving = 0U; }
+                    continue;
+                }
                 if (!dry_run && !claw_start_close() && !claw_start_close())
                 {
                     rtf_grab_abort_reason = 5U; /* Local USART6 transmit failed. */
@@ -690,9 +705,9 @@ retry_capture:
                 stage3_base_stop(&moving);
                 if (push_moving) tower_qianhou_stop();
                 push_moving = 0U;
-                base_pose_delay(400U);
-                const uint8_t ok = (!dry_run && CLAW_TX_ONLY) ?
-                    tower_grasp_raise_held() : tower_grasp_recover_to_top();
+                if (dry_run) base_pose_delay(400U);
+                else claw_wait_closed();
+                const uint8_t ok = dry_run ? tower_grasp_recover_to_top() : tower_grasp_raise_held();
                 rtf_grab_stage = ok ? 3U : 5U;
                 if (!ok)
                 {
@@ -893,7 +908,8 @@ retry_capture:
             if (!dry_run) bus_servo_load(CLAW_BUS_ID, 1U);
             lift_state = rtf_grab_stage = 1U;
             rtf_grab_abort_reason = 0U;
-            commit_good = HAL_GetTick(); outside_frames = 0U;
+            depth_ready = 0U;
+            descent_started = commit_good = HAL_GetTick(); outside_frames = 0U;
             continue;
         }
 

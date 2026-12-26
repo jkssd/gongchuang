@@ -57,7 +57,7 @@ osThreadId_t defaultTaskHandle;
 const osThreadAttr_t defaultTask_attributes = {
   .name = "defaultTask",
   .stack_size = 768 * 4,
-  .priority = (osPriority_t) osPriorityNormal,
+  .priority = (osPriority_t) osPriorityBelowNormal,
 };
 /* Definitions for PoseTask */
 osThreadId_t PoseTaskHandle;
@@ -166,9 +166,10 @@ void MX_FREERTOS_Init(void) {
   /* creation of TowerTask */
   TowerTaskHandle = osThreadNew(TowerTaskEntry, NULL, &TowerTask_attributes);
 
-  /* USB runs after the application tasks. Keep MapTask and USB at
-     equal priority so the busy drive loop still services both radars. */
+#if !V7_MANUAL_OBSTACLES
+  /* Decode and pre-plan only in the controller's idle slots. */
   defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
+#endif
 
 #endif
   /* USER CODE BEGIN RTOS_THREADS */
@@ -192,7 +193,7 @@ void StartDefaultTask(void *argument)
   /* USER CODE BEGIN StartDefaultTask */
   (void)argument;
 #if !V7_USB_RADAR_BENCH
-  /* MapTask signals once after TowerTask has completed startup. */
+  /* One launch signal at boot. No station suspend/resume cycle. */
   (void)osThreadFlagsWait(V7_USB_PREPARE,osFlagsWaitAny,osWaitForever);
   MX_USB_OTG_FS_HCD_Init();
 #endif

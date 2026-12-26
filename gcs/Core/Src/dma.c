@@ -20,6 +20,7 @@
 
 /* Includes ------------------------------------------------------------------*/
 #include "dma.h"
+#include "bus_servo.h"
 
 /* USER CODE BEGIN 0 */
 
@@ -56,6 +57,10 @@ void MX_DMA_Init(void)
   /* DMA1_Stream7_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA1_Stream7_IRQn, 5, 0);
   HAL_NVIC_EnableIRQ(DMA1_Stream7_IRQn);
+#if !CLAW_USART6_TX_ONLY
+  HAL_NVIC_SetPriority(DMA2_Stream1_IRQn, 5, 0);
+  HAL_NVIC_EnableIRQ(DMA2_Stream1_IRQn);
+#endif
   HAL_NVIC_SetPriority(DMA2_Stream6_IRQn, 5, 0);
   HAL_NVIC_EnableIRQ(DMA2_Stream6_IRQn);
 

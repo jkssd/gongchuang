@@ -18,6 +18,10 @@ typedef struct {
     uint32_t config_bytes, ports, ready_mask, disconnects;
     uint32_t last_request, last_urb, last_channel, usb_errors;
     V7UsbPortInfo port[4];
+    /* ready_mask = handshake. live_mask requires a complete point sweep. */
+    uint32_t live_mask, last_scan_ms[2], stream_restarts[2], last_device_error[2];
+    uint32_t last_rx_ms[2], max_service_gap_ms, active_sweeps[2], station_sweeps[2];
+    uint32_t first_scan_ms[2], bad_events[2];
 } V7UsbRadarInfo;
 
 extern volatile V7UsbRadarInfo v7_usb;
@@ -25,7 +29,7 @@ extern volatile V7UsbRadarInfo v7_usb;
 void v7_usb_in_nak(uint8_t channel);
 #endif
 #define V7_USB_PREPARE 1U
-void v7_usb_park(void);
+void v7_usb_start(void);
 uint32_t v7_usb_begin_plan(void);
 void v7_usb_radar_run(void) __attribute__((noreturn));
 #endif

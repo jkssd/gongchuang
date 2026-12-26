@@ -60,6 +60,14 @@ int v7_repair(float x,float y,float heading,unsigned phase);
 void v7_fixture(void);
 int v7_work(int z);
 int v7_changed(void);
+void v7_preview_target(unsigned phase);
+uint32_t v7_remaining_zones(const wp_t *w,float x,float y);
+#define V7_BEND_MM 26.f
+float v7_corner_arc(unsigned i,float x,float y,float yaw);
+extern volatile float v7_corner_radius;
+extern uint32_t v7_bend_zones;
+void v7_preview_handoff(const wp_t *w);
+void v7_preview_compute(float x,float y,float yaw,uint32_t known,const Point fixed[25]);
 void v7_reset_recovery(void);
 void v7_avoid(int z);
 /* MapTask brackets a local job (2..8) and its return with this call.

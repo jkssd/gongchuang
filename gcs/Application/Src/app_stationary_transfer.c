@@ -50,12 +50,12 @@ static const transfer_pose_t pick = {
     TL_TRAY_BASE_MOTOR_DEG / TL_DIZUO_CHILUN, TL_TRAY_LIFT_DEG, TL_TRAY_PUSH_DEG
 };
 /* Only the second layer changes lift. Keep all planar targets and tray poses. */
-#define STACK_PLACE_LIFT_DEG 1100.0f
+#define STACK_PLACE_LIFT_DEG 1050.0f
 static const transfer_pose_t rings_pose[3] = {
 	
-    { 41.00f, 1560.00f, 115.00f },
-    {  1.00f, 1560.00f, 286.00f },
-    {-44.0f, 1560.00f, 198.00f },
+    { 40.50f, 1560.00f, 110.00f },
+    {  1.00f, 1560.00f, 285.00f },
+    {-41.7f, 1560.00f, 200.00f },
 };
 
 volatile uint8_t v6_retrieved, v6_placed;
@@ -658,8 +658,6 @@ static uint8_t pick_material(uint8_t color, uint32_t tray_started,
     app_dbg_transfer_lift_target = pick.s;
     if (!move_lift(pick.s, motion)) return 0U;
 #if APP_TRANSFER_CLAW_ENABLE
-    claw_start_close();
-    osDelay(400U);
     if (!claw_close_confirmed())
     {
         app_dbg_transfer_fault = 6U;
@@ -749,8 +747,6 @@ static uint8_t run_transfer(const uint8_t colors[3], const uint8_t rings[3],
         app_dbg_transfer_lift_target = source.s;
         if (!move_lift(source.s, motion)) goto failed;
 #if APP_TRANSFER_CLAW_ENABLE
-        claw_start_close();
-        osDelay(400U);
         if (!claw_close_confirmed())
         {
             app_dbg_transfer_fault = 6U;
@@ -903,7 +899,7 @@ uint8_t APP_StationaryTransfer_VerifyTop(void)
     return fixed_lift_check(0.0f, NULL, NULL, 1U);
 }
 
-/* 四、五阶段在两轴并行运动时轮询实际位置。最后读旋转轴，进入窗口即放行。
+/* 四、五、七、八的三个环位都要等旋转、平推同时稳定。
    d 为机构角，旋转轴误差必须换回电机角。多圈位置不能对 360 度取余。 */
 static uint8_t fixed_planar_once(float d, float q, uint8_t tray, uint8_t sent,
                                  const transfer_motion_t *motion)
@@ -912,6 +908,9 @@ static uint8_t fixed_planar_once(float d, float q, uint8_t tray, uint8_t sent,
     if (!sent && !fixed_send(d, q, tray, motion)) return 0U;
     const uint32_t start = HAL_GetTick();
     uint32_t last_d = start, last_q = start;
+    uint32_t stable_since = start;
+    float anchor_d = 0.f, anchor_q = 0.f;
+    unsigned pairs = 0;
     q = planar_push_target(q, tray);
     while (HAL_GetTick() - start < TRANSFER_AXIS_WAIT_MS)
     {
@@ -920,6 +919,8 @@ static uint8_t fixed_planar_once(float d, float q, uint8_t tray, uint8_t sent,
         if (isfinite(actual_q)) last_q = q_time;
         const float actual_d = tower_axis_position_to_deg(base, transfer_position(base, last_d));
         const uint32_t now = HAL_GetTick();
+        if (now - last_d > TRANSFER_AXIS_FEEDBACK_GAP_MS || now - last_q > TRANSFER_AXIS_FEEDBACK_GAP_MS)
+            pairs = 0;
         if (isfinite(actual_d)) last_d = now;
         if (now - last_q >= TRANSFER_AXIS_LINK_LOST_MS) return link_lost(push);
         if (now - last_d >= TRANSFER_AXIS_LINK_LOST_MS) return link_lost(base);
@@ -932,10 +933,19 @@ static uint8_t fixed_planar_once(float d, float q, uint8_t tray, uint8_t sent,
         if (push_ok && isfinite(actual_d) &&
             fabsf(actual_d - d) * TL_DIZUO_CHILUN <= TL_S4_DROP_MOTOR_TOL_DEG)
         {
-            app_dbg_transfer_feedback_axis = 0U;
-            fixed_feedback_confirmed();
-            return 1U;
-        }
+            /* Compare against a fixed pair, so slow settling cannot accumulate
+               inside a sliding window. Do not retransmit while settling. */
+            if (!pairs || fabsf(actual_d-anchor_d) > PLACE_COARSE_STABLE_DEG ||
+                          fabsf(actual_q-anchor_q) > PLACE_COARSE_STABLE_DEG) {
+                anchor_d=actual_d; anchor_q=actual_q; stable_since=now; pairs=0;
+            }
+            ++pairs;
+            if (tray || (pairs>=3U && now-stable_since>=30U)) {
+                app_dbg_transfer_feedback_axis = 0U;
+                fixed_feedback_confirmed();
+                return 1U;
+            }
+        } else pairs=0;
         osDelay(5U);
     }
     app_dbg_transfer_fault = app_dbg_transfer_feedback_axis;
@@ -1010,8 +1020,7 @@ static uint8_t fixed_open(void)
 
 static uint8_t fixed_close(void)
 {
-    /* This call already enables torque, sends the absolute close twice
-       in TX-only mode and waits 150 ms after the final command. */
+    /* Retry only a local send failure. Feedback polling never reissues close. */
     for (unsigned n=0; !claw_close_confirmed(); ++n)
     {
         if (n>=2) {app_dbg_transfer_fault=6U;return 0U;}
@@ -1083,7 +1092,7 @@ uint8_t APP_StationaryTransfer_RunFixed(const uint8_t colors[3], const uint8_t r
         if (!fixed_tray(rings[(i + 1U) % 3U])) goto failed;
 #if APP_TRANSFER_CLAW_ENABLE
         if (!fixed_open()) goto failed;
-        osDelay(CLAW_RELEASE_MS);
+        claw_wait_release();
 #endif
         if (i < 2U)
         {
@@ -1112,7 +1121,7 @@ uint8_t APP_StationaryTransfer_RunFixed(const uint8_t colors[3], const uint8_t r
         if (!fixed_transfer_held(&pick, 1U, pick.s)) goto failed;
 #if APP_TRANSFER_CLAW_ENABLE
         if (!fixed_open()) goto failed;
-        osDelay(CLAW_RELEASE_MS);
+        claw_wait_release();
 #endif
         if (i < 2U)
         {

@@ -1,12 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-MaixCAM2：USB 摄像头(HOST) + YOLO11 识别 + WiFi 无线图传
-
-功能：
-  1. USB 口切 HOST，读取外接 USB 摄像头（标准 UVC）
-  2. YOLO11 推理 + 画框标记（类别 分数 中心坐标）
-  3. 本地屏幕显示 + WiFi MJPEG 图传
-     - http://<设备IP>:8000/stream  无识别框的实时画面
+MaixCAM2：USB 摄像头采集、YOLO11 识别、本地显示与 STM32 串口通信。
 
 模型：/root/models/gongchuang_v4/model.mud（16类，含 dblue/lblue/purple）
       三尺度 4D 输出，输入 320x256。
@@ -19,10 +13,10 @@ from collections import deque
 
 import cv2
 import numpy as np
-from maix import app, image, display, nn, http
+from maix import app, image, display, nn
 
 # ==================== 纯采集模式 ====================
-# 设备上存在此文件时不加载YOLO、不跑扫码，只推纯原图（无识别框），
+# 设备上存在此文件时不加载YOLO、不跑扫码，仅本地预览（无识别框），
 # 专门用于数据集采集。删掉该文件即恢复正常识别模式。
 CAPTURE_FLAG = "/root/capture_raw_mode"
 
@@ -233,13 +227,10 @@ def load_detector():
     print("      模型类别数:", len(labels), labels)
     print("      input:", detector.input_width(), "x", detector.input_height())
 
-    # 预热：nn.YOLO11 首次 detect() 会返回空结果，必须先跑几次丢弃。
+    # 预热时分配与正常推理共用的缓冲，避免首次追料再分配。
     try:
         mw, mh = detector.input_width(), detector.input_height()
-        warm_rgb = cv2.cvtColor(
-            cv2.resize(np.zeros((mh, mw, 3), dtype=np.uint8), (mw, mh)),
-            cv2.COLOR_BGR2RGB)
-        warm_img = image.cv2image(warm_rgb, bgr=False)
+        warm_img = _model_input.convert(np.zeros((CAMERA_HEIGHT,CAMERA_WIDTH,3), np.uint8), mw, mh)
         for _ in range(3):
             detector.detect(warm_img, conf_th=0.25, iou_th=YOLO_IOU)
         print("      模型预热完成")
@@ -251,23 +242,24 @@ def load_detector():
 def blue_hsv_detection(frame, x0, y0, x1, y1, config):
     """Require blue surface support, then refine the YOLO proposal with HSV."""
     mx, my = (x1 - x0) // 4, (y1 - y0) // 4
-    patch = frame[y0 + my:y1 - my:2, x0 + mx:x1 - mx:2]
+    # Convert the ROI once. Reuse its blue mask for the central vote and edges.
+    roi = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+    patch = roi[my:y1-y0-my:2, mx:x1-x0-mx:2]
     if patch.size < 36:
         return None
-    hue, saturation, value = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV).reshape(-1, 3).T
-    valid = (hue >= 75) & (hue <= 132) & (saturation >= 40) & (value >= 25) & (value < 250)
-    total = np.count_nonzero(valid)
-    if total < max(8, 0.45 * hue.size):
+    box_mask = cv2.inRange(roi, (75, 40, 25), (132, 255, 249))
+    valid = box_mask[my:y1-y0-my:2, mx:x1-x0-mx:2]
+    total = cv2.countNonZero(valid)
+    if total < max(8, 0.45 * valid.size):
         return None
     matches = []
     for label in ("lblue", "dblue"):
         h0, h1, s0, s1, v0, v1 = config[label]
-        match = valid & (hue >= h0) & (hue <= h1) & (saturation >= s0) & (saturation <= s1) & (value >= v0) & (value <= v1)
-        if np.count_nonzero(match) * 100 >= config["ratio"] * total:
+        match = cv2.inRange(patch, (max(75,h0), max(40,s0), max(25,v0)),
+                            (min(132,h1), s1, min(249,v1)))
+        if cv2.countNonZero(match) * 100 >= config["ratio"] * total:
             matches.append(label)
     label = matches[0] if len(matches) == 1 else None
-    roi = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
-    box_mask = cv2.inRange(roi, (75, 40, 25), (132, 255, 249))
     contours, _ = cv2.findContours(box_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if contours:
         x, y, w, h = cv2.boundingRect(max(contours, key=cv2.contourArea))
@@ -295,12 +287,38 @@ def material_matches_hsv(frame, x0, y0, x1, y1, limits, ratio):
     return cv2.countNonZero(mask) * 100 >= mask.size * ratio
 
 
+class ModelInput:
+    """Only the synchronous YOLO caller owns this storage. Never pass it to preview."""
+    def __init__(self):
+        self.scaled = self.rgb = None
+        self.direct = not YOLO_DUAL_BUFF
+
+    def convert(self, frame, w, h):
+        shape = (h, w, 3)
+        if self.rgb is None or self.rgb.shape != shape:
+            self.rgb = np.empty(shape, np.uint8)
+            self.scaled = None
+        src = frame
+        if frame.shape[:2] != (h, w):
+            if self.scaled is None:
+                self.scaled = np.empty_like(self.rgb)
+            src = cv2.resize(frame, (w, h), dst=self.scaled)
+        rgb = cv2.cvtColor(src, cv2.COLOR_BGR2RGB, dst=self.rgb)
+        if self.direct:
+            try:
+                return image.cv2image(rgb, bgr=False, copy=False)
+            except (TypeError, ValueError, RuntimeError):
+                self.direct = False
+        return image.cv2image(rgb, bgr=False)
+
+
+_model_input = ModelInput()
+
+
 def yolo_detections(detector, labels, frame, tracked_label=None, pickup=False, single=False):
     fh, fw = frame.shape[:2]
     mw, mh = detector.input_width(), detector.input_height()
-    work = frame if (fw, fh) == (mw, mh) else cv2.resize(frame, (mw, mh))
-    rgb = cv2.cvtColor(work, cv2.COLOR_BGR2RGB)
-    model_img = image.cv2image(rgb, bgr=False)
+    model_img = _model_input.convert(frame, mw, mh)
     # In pickup mode the controller consumes only material detections >= .40.
     # Keep the weaker blue proposals for the existing two-shade vote.
     threshold = (OCCLUDED_MIN_SCORE if tracked_label in BLUE_LABELS else MATERIAL_MIN_SCORE) if pickup else YOLO_CONF
@@ -788,12 +806,87 @@ def read_camera_gyro():
             if math.isfinite(magnitude):
                 valid, rate = 1, min(65535, round(100 * magnitude))
     except Exception as exc:
-        print("[IMU] 读取失败:", exc)
+        # An unavailable IMU must not flood the console on every pickup frame.
+        now = pytime.monotonic()
+        if now >= getattr(read_camera_gyro, "log_at", 0.):
+            print("[IMU] 读取失败:", exc)
+            read_camera_gyro.log_at = now+5.
     return valid, rate
 
 
+class PickupGyro:
+    """Keep cold IMU setup and I/O out of the moving camera's frame loop."""
+    def __init__(self):
+        import threading
+        self.active = threading.Event()
+        self.closing = threading.Event()
+        self.bus = threading.Lock()
+        self.latest = None
+        self.worker = threading.Thread(target=self._run, daemon=True)
+        self.worker.start()
+
+    def _run(self):
+        # The first read imports the driver, opens the IMU and loads its calibration.
+        with self.bus:
+            read_camera_gyro()
+        while True:
+            self.active.wait()
+            if self.closing.is_set():
+                return
+            with self.bus:
+                started = pytime.monotonic()
+                result = read_camera_gyro()
+            self.latest = started, result
+            if self.closing.wait(.010):
+                return
+
+    def enable(self, tracking):
+        if tracking:
+            self.active.set()
+        else:
+            self.active.clear()
+            self.latest = None
+
+    def sample(self):
+        item = self.latest
+        # Time the beginning of the I/O. A slow call cannot refresh an old rate.
+        if item is not None and self.active.is_set() and 0 <= pytime.monotonic()-item[0] <= .040:
+            return item[1]
+        return 0, 0
+
+    def single(self):
+        if self.active.is_set():
+            return self.sample()
+        with self.bus:
+            return read_camera_gyro()
+
+    def stop(self):
+        self.closing.set()
+        self.active.set()
+        self.worker.join(.05)
+
+
+_pickup_gyro = None
+
+
+def warm_pickup():
+    # Exercise both OpenCV paths once, before the first real tracking request.
+    try:
+        tile = np.arange(56*56*3, dtype=np.uint8).reshape(56, 56, 3)
+        for src in (cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY), tile):
+            cv2.matchTemplate(src, src[8:48,8:48].copy(), cv2.TM_CCOEFF_NORMED)
+    except (ValueError, cv2.error):
+        pass
+    try:
+        return PickupGyro()
+    except (ImportError, RuntimeError, OSError):
+        # Single-thread builds keep the original direct read after warm-up.
+        read_camera_gyro()
+        return None
+
+
 def uart_send_camera_gyro():
-    valid, rate = read_camera_gyro()
+    valid, rate = _pickup_gyro.single() if _pickup_gyro is not None else read_camera_gyro()
     if _uart is not None:
         body = [CMD_CAMERA_GYRO, valid, rate >> 8, rate & 0xFF]
         try:
@@ -1313,7 +1406,7 @@ _S4_REF = np.append(cv2.undistortPoints(
     _s4p_K, _s4p_DIST).reshape(2), 1.)
 
 
-def _table_measure(frame, captured=None):
+def _table_measure(frame, captured=None, superseded=None):
     """The stationary rim is a landmark even while all three pieces move."""
     if frame.shape[:2] != (480,640):
         return None
@@ -1321,13 +1414,13 @@ def _table_measure(frame, captured=None):
     edges = cv2.Canny(cv2.GaussianBlur(gray,(5,5),1.1),20,52)
     contours = cv2.findContours(edges,cv2.RETR_LIST,cv2.CHAIN_APPROX_NONE)[-2]
     good = []
-    for arc in sorted(contours,key=len,reverse=True)[:8]:
+    # Small clutter contours cannot pass the 360-point rim test.
+    for arc in sorted((c for c in contours if len(c)>=360),key=len,reverse=True)[:8]:
         # STM32 rejects table measurements at 200 ms. Do not start another
         # ellipse fit on an expired frame while a pickup request is waiting.
-        if captured is not None and pytime.monotonic()-captured >= .200:
+        if (superseded is not None and superseded()) or (
+                captured is not None and pytime.monotonic()-captured >= .200):
             return None
-        if len(arc)<360:
-            break
         pts = arc.reshape(-1,2)
         pts = pts[(pts[:,0]>3)&(pts[:,0]<636)&(pts[:,1]>3)&(pts[:,1]<476)]
         if len(pts)<300:
@@ -1857,6 +1950,7 @@ class RowAlignment:
     def __init__(self, mode, token):
         self.mode, self.token = mode, token
         self.loaded = mode == CMD_LOADED_ROW
+        self.missing_mid = 0
         self.mid = None
         self.line = None
         self.side = RIGHT
@@ -1934,6 +2028,17 @@ class RowAlignment:
             observed = self.observe(frame,detections)
         except _S4_BAD_FIT:
             observed, self.line = {}, None
+        # Keep a valid middle-ring measurement even if a side is missing.
+        # Two fresh partials without that measurement release the lock on
+        # both ends. An empty frame alone must never suggest a movement.
+        if self.mid is not None and not observed and self.count in (1, 2):
+            self.missing_mid += 1
+            if self.missing_mid >= 2:
+                self.mid = self.line = None
+                self.action = self.partial(row_boxes(detections, self.loaded))
+                self.missing_mid = 0
+        else:
+            self.missing_mid = 0
         elapsed = round((pytime.monotonic()-captured)*1000)
         packet = bytearray(_s4p_packet(observed,self.token,seq,elapsed,self.line))
         packet[1] = self.mode
@@ -2256,10 +2361,12 @@ def raw_watch_send(watch, detections, width, height, now):
 
 
 
-# One current-image measurement between full detections, only during approach.
+# At most two measured frames from one fixed full-frame reference, approach only.
 # Near the gripper every packet comes from a new inference.
 S3_FOLLOW_MIN_SCORE = .70
 S3_FOLLOW_MAX_S = .125
+S3_SEARCH_LIMIT = 112  # maximum displacement from the last YOLO box, native pixels
+S3_MAX_PX_S = 2200.
 S3_FULL_RADIUS_PX = 64
 S3_FRAME_S = .250
 S3_POLL_S = .020  # STM32 has one mailbox and a 20 ms tracking loop.
@@ -2274,12 +2381,30 @@ class PickupFrames:
     """Keep only a single, recent detector reference for this colour request."""
     def __init__(self, now):
         self.anchor = None
+        self.remaining = 0
+        self.interval = S3_POLL_S
+        self.previous = self.velocity = None
         self.since = self.last = now
         self.full = self.fast = self.tx = self.late = self.failed = 0
         self.max_gap = self.max_age = 0.
 
+    def _observed(self, captured, target):
+        x0, y0, x1, y1 = target["observed_edges"]
+        x, y = (x0+x1)*.5, (y0+y1)*.5
+        prior = self.previous
+        self.previous = captured, target["label"], x, y
+        self.velocity = None
+        if prior and prior[1] == target["label"] and .012 < captured-prior[0] <= S3_FOLLOW_MAX_S:
+            dt = captured-prior[0]
+            vx, vy = (x-prior[2])/dt, (y-prior[3])/dt
+            if math.hypot(vx, vy) <= S3_MAX_PX_S:
+                self.velocity = vx, vy
+
     def remember(self, frame, selected, captured):
         self.anchor = None
+        if selected is None:
+            self.previous = self.velocity = None
+            return
         if (selected is None or selected["score"] < S3_FOLLOW_MIN_SCORE or
                 frame.shape[:2] != (480, 640) or not _pickup_far(selected["observed_edges"])):
             return
@@ -2288,33 +2413,86 @@ class PickupFrames:
             return
         # Include the object boundary. A plain black interior is not a template.
         patch = frame[y0-4:y1+4:2, x0-4:x1+4:2].copy()
-        if cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).std() >= 16:
-            self.anchor = captured, selected, patch
+        gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+        if gray.std() >= 16:
+            self._observed(captured, selected)
+            self.anchor = captured, selected, patch, gray[::2,::2].copy()
+            self.remaining = 2
+
+    def pace(self, age):
+        # Distribute the ROI replies in the time left before the next full
+        # capture. Do not bunch them into one STM32 polling interval.
+        period = 1. / CAMERA_FPS
+        self.interval = S3_POLL_S
+        if age + period >= S3_FOLLOW_MAX_S:
+            self.remaining = 1
+        else:
+            next_full = (int(age/period)+2) * period
+            self.interval = max(S3_POLL_S, min(period, .5*(next_full-age-.002)))
+
+    def measure(self, frame, captured, label):
+        # Both measurements use the original detector timestamp and patch.
+        # Never advance a reference from template outputs or on any failure.
+        ref = self.anchor
+        hit = self.follow(frame, captured, label)
+        if hit is not None:
+            self._observed(captured, hit)
+        if hit is not None and self.remaining > 1:
+            self.remaining -= 1
+            self.anchor = ref
+        return hit
 
     def follow(self, frame, captured, label):
         anchor, self.anchor = self.anchor, None
         if anchor is None or frame.shape[:2] != (480, 640):
             return None
-        stamp, selected, patch = anchor
+        stamp, selected, patch, coarse = anchor
         if label != selected["label"] or not 0 < captured-stamp <= S3_FOLLOW_MAX_S:
             return None
         x0, y0, x1, y1 = selected["observed_edges"]
-        # The displacement is measured on this frame, never extrapolated.
-        r = min(12, (min(x1-x0, y1-y0)+3)//8, (min(x0,y0,640-x1,480-y1)-4)//2)
-        if r < 4:
+        # A fixed 20-pixel search frequently loses fast material. Size the
+        # search using acquisition times. Motion only positions the search
+        # window. A position is never sent without a match on this frame.
+        dt = captured-stamp
+        mx = my = 0
+        size = min(x1-x0, y1-y0)
+        if self.velocity is not None:
+            age = captured-self.previous[0]
+            mx = self.previous[2] - (x0+x1)/2 + age*self.velocity[0]
+            my = self.previous[3] - (y0+y1)/2 + age*self.velocity[1]
+            radius = min(64, max(28, int(18+500*dt)))
+        else:
+            radius = min(64, int(.65*size), int(12+S3_MAX_PX_S*dt))
+        limit = min(S3_SEARCH_LIMIT, int(10+S3_MAX_PX_S*dt))
+        # Quarter-scale grey search, then a small colour refinement at
+        # half scale. Both samples align with the same reference grid.
+        left = int(math.ceil(max(-limit, mx-radius, 4-x0)/4))*4
+        top = int(math.ceil(max(-limit, my-radius, 4-y0)/4))*4
+        right = int(math.floor(min(limit, mx+radius, 636-x1)/4))*4
+        bottom = int(math.floor(min(limit, my+radius, 476-y1)/4))*4
+        if right-left < 12 or bottom-top < 12:
             return None
-        area = frame[y0-4-2*r:y1+4+2*r:2, x0-4-2*r:x1+4+2*r:2]
-        scores = cv2.matchTemplate(area, patch, cv2.TM_CCOEFF_NORMED)
+        area = frame[y0-4+top:y1+4+bottom:4, x0-4+left:x1+4+right:4]
+        scores = cv2.matchTemplate(cv2.cvtColor(area, cv2.COLOR_BGR2GRAY),
+                                   coarse, cv2.TM_CCOEFF_NORMED)
         _, peak, _, (x,y) = cv2.minMaxLoc(scores)
-        if not (peak >= .90 and 0 < x < 2*r and 0 < y < 2*r):
+        if not (peak >= .76):
             return None
         scores[max(0,y-2):y+3, max(0,x-2):x+3] = -1
         if scores.max() >= peak-.035:
             return None
-        candidate = area[y:y+patch.shape[0], x:x+patch.shape[1]]
+        dx, dy = left+4*x, top+4*y
+        ax, ay = max(left, dx-6), max(top, dy-6)
+        bx, by = min(right, dx+6), min(bottom, dy+6)
+        fine = frame[y0-4+ay:y1+4+by:2, x0-4+ax:x1+4+bx:2]
+        scores = cv2.matchTemplate(fine, patch, cv2.TM_CCOEFF_NORMED)
+        _, peak, _, (x,y) = cv2.minMaxLoc(scores)
+        if not (peak >= .90 and 0 < x < scores.shape[1]-1 and 0 < y < scores.shape[0]-1):
+            return None
+        candidate = fine[y:y+patch.shape[0], x:x+patch.shape[1]]
         if max(cv2.mean(cv2.absdiff(candidate, patch))[:3]) > 14:
             return None
-        dx, dy = 2*(x-r), 2*(y-r)
+        dx, dy = ax+2*x, ay+2*y
         edges = x0+dx, y0+dy, x1+dx, y1+dy
         if not _pickup_far(edges):
             return None
@@ -2378,7 +2556,7 @@ def stage3_send(watch, detections, frame, captured, mode, stats=None):
         x0, y0, x1, y1 = target["observed_edges"]
         dx = round((x0 + x1) * 320.0 / width - RAW_REF_X_640) & 0xFFFF
         dy = round((y0 + y1) * 240.0 / height - RAW_REF_Y_640) & 0xFFFF
-    gyro_ok, rate = read_camera_gyro()
+    gyro_ok, rate = _pickup_gyro.sample() if _pickup_gyro is not None else read_camera_gyro()
     flags = (watch["color"] << 5) | int(target is not None) | (gyro_ok << 1)
     body = [CMD_STAGE3, flags, dx >> 8, dx & 0xFF, dy >> 8, dy & 0xFF,
             rate >> 8, rate & 0xFF]
@@ -2544,7 +2722,7 @@ def _qr_auto_exposure(cam):
 
 
 def _qr_gray(img):
-    # 只在当前 read 周期内使用相机缓冲，不把视图交给图传线程。
+    # 只在当前 read 周期内使用相机缓冲，不把视图交给显示线程。
     arr = image.image2cv(img, ensure_bgr=False, copy=False)
     if arr.ndim == 2:
         return arr
@@ -2621,13 +2799,7 @@ def light_off():
             pass
 
 
-def show_qr_unavailable(disp, stream):
-    """板载相机不可用时刷一张明确的提示画面。
-
-    背景：若只是停在 USB 摄像头的最后一帧，屏幕上还是"物料识别画面"，
-    现场会误判成"MaixCAM2 没跳到扫码状态"。这里画一张带文字的提示图，
-    同时推给图传，屏幕上立刻能看出是相机问题而不是流程没触发。
-    """
+def show_qr_unavailable(disp):
     try:
         w, h = 640, 480
         if disp is not None:
@@ -2638,8 +2810,6 @@ def show_qr_unavailable(disp, stream):
         tip.draw_string(20, 190, "check MIPI camera", image.COLOR_WHITE, scale=1.0)
         if disp is not None:
             disp.show(tip)
-        if stream is not None:
-            stream.write(tip.to_format(image.Format.FMT_JPEG).to_bytes())
     except Exception as exc:
         print("      提示画面绘制失败:", exc)
 
@@ -2859,8 +3029,8 @@ def _qr_preview(img, video):
     if video is not None:
         try:
             # Camera buffers can be reused on the next read. Hand only an
-            # owned copy to the display / JPEG worker.
-            video.put(image.image2cv(_qr_fast_image(img), ensure_bgr=True, copy=True))
+            # owned copy to the LCD worker.
+            video.put(image.image2cv(_qr_fast_image(img), ensure_bgr=True, copy=True), realtime=True)
         except Exception:
             pass
 
@@ -2896,6 +3066,7 @@ def qr_center_align(cam_qr, video, deadline, decode):
     print("      [对中] 检查二维码是否在画面中央（对中同时解码）...")
     cand = None
     cand_cnt = 0
+    last_frame = pytime.monotonic()
 
     move_ready = 0.0
     for _ in range(CENTER_MAX_ITERS):
@@ -2906,10 +3077,16 @@ def qr_center_align(cam_qr, video, deadline, decode):
 
         budget = max(1, min(40, int((deadline - pytime.monotonic()) * 1000)))
         img = cam_qr.read(block=True, block_ms=budget)
+        now = pytime.monotonic()
+        if now-last_frame > S3_FRAME_S:
+            cand, cand_cnt = None, 0
+            if move_ready > now:
+                uart_scan_stop()
+                move_ready = 0.
         if img is None:
             pytime.sleep(0.01)
             continue
-
+        last_frame = now
         digits, qr, source_w, source_h = decode(img)
         if digits:
             if digits == cand:
@@ -3001,9 +3178,9 @@ def qr_center_align(cam_qr, video, deadline, decode):
     return None, False
 
 
-def qr_scan_loop(cam_qr, disp, stream, on_result=None, timeout_s=QR_SCAN_TIMEOUT_S,
+def qr_scan_loop(cam_qr, disp, _unused=None, on_result=None, timeout_s=QR_SCAN_TIMEOUT_S,
                  enable_move=True, still_s=QR_SEARCH_AFTER_S):
-    video = S4Video(stream, disp) if stream is not None or disp is not None else None
+    video = S4Video(disp) if disp is not None else None
     try:
         return _scan_frames(cam_qr, video, on_result, timeout_s, enable_move, still_s)
     finally:
@@ -3021,9 +3198,14 @@ def _scan_frames(cam_qr, video, on_result, timeout_s, enable_move, still_s):
     scan_step = 0
     qr_stats_at, decoded, total = t0, 0, 0
     reader = QRReader(cam_qr)
+    last_image = None
 
     def decode(img):
-        nonlocal qr_stats_at, decoded, total
+        nonlocal qr_stats_at, decoded, total, last_image
+        captured = pytime.monotonic()
+        if last_image is not None and captured-last_image > S3_FRAME_S:
+            reader.count, reader.candidate = 0, None
+        last_image = captured
         result = reader.read(img)
         now = pytime.monotonic()
         decoded += 1
@@ -3047,6 +3229,11 @@ def _scan_frames(cam_qr, video, on_result, timeout_s, enable_move, still_s):
 
     def search_tick(now):
         nonlocal scan_step, move_end
+        if last_image is None or now-last_image > S3_FRAME_S:
+            if move_end > now:
+                uart_scan_stop()
+                move_end = 0.
+            return
         if (enable_move and not reader.count and search_at <= now < deadline
                 and now >= move_end and scan_step < QR_SEARCH_MAX_STEPS):
             uart_send_scan(QR_SEARCH_FORWARD_VX, 0, SCAN_STEP_T)
@@ -3158,7 +3345,10 @@ def open_usb_camera(wait_seconds=10):
             break
         for dev in ([USB_DEVICE_PATH] if USB_DEVICE_PATH else list_video_devices()):
             if os.path.exists(dev):
-                cap = try_open_video_device(dev)
+                try:
+                    cap = try_open_video_device(dev)
+                except (cv2.error, OSError):
+                    cap = None
                 if cap is not None:
                     return cap, dev
         pytime.sleep(0.5)
@@ -3167,29 +3357,6 @@ def open_usb_camera(wait_seconds=10):
         if tick % 20 == 0:
             print("      等待摄像头... %ds | /dev/video=%s" % (int(waited), list_video_devices()))
     return None, None
-
-
-STREAM_HTML = """<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>MaixCAM2 YOLO 图传</title></head>
-<body style="margin:0;background:#111;text-align:center">
-<h3 style="color:#ddd;font-family:sans-serif">MaixCAM2 · USB摄像头原始图传</h3>
-<img src="/stream" alt="stream" style="max-width:100%">
-</body></html>"""
-
-
-def to_jpeg(img):
-    try:
-        return img.to_jpeg()
-    except AttributeError:
-        return img.to_format(image.Format.FMT_JPEG)
-
-
-def push_frame(stream, frame):
-    img = image.cv2image(frame, bgr=True, copy=True)
-    try:
-        stream.write(to_jpeg(img))
-    except Exception:
-        stream.write(img)
 
 
 class LatestCamera:
@@ -3208,6 +3375,12 @@ class LatestCamera:
             self.worker = None  # Same synchronous capture if threading is unavailable.
 
     def _read(self):
+        try:
+            self._capture()
+        finally:
+            self.cap.release()  # Only the reader may close a blocked capture.
+
+    def _capture(self):
         while self.running:
             try:
                 ok, frame = self.cap.read()
@@ -3222,7 +3395,10 @@ class LatestCamera:
 
     def read(self, timeout=.25):
         if self.worker is None:
-            ok, frame = self.cap.read()
+            try:
+                ok, frame = self.cap.read()
+            except Exception:
+                ok, frame = False, None
             return ok, frame, pytime.monotonic()
         with self.ready:
             if self.pending is None:
@@ -3233,19 +3409,19 @@ class LatestCamera:
     def release(self):
         self.running = False
         if self.worker is not None:
-            self.worker.join()
-        self.cap.release()
+            self.worker.join(.10)
+        else:
+            self.cap.release()
 
 
 class S4Video:
-    """Only the newest frame waits for JPEG encoding. Never delay UART."""
-    def __init__(self, stream, disp):
-        self.stream = stream
+    """Only the latest local LCD frame waits. UART never waits on the display."""
+    def __init__(self, disp):
         self.disp = disp
         self.active = None
         self.frames = deque(maxlen=1)
         self.count = 0
-        self.disabled = False
+        self.disabled = disp is None
 
     def _show(self, frame, detections, selected, line, prediction):
         # Annotate a copy only when the display or the ring overlay needs it.
@@ -3264,17 +3440,8 @@ class S4Video:
                 cv2.rectangle(show, (cx-r,cy-r), (cx+r,cy+r), amber, 1)
                 cv2.putText(show, "R2 PRED", (max(0,cx-r),max(16,cy-r-4)),
                             cv2.FONT_HERSHEY_SIMPLEX, .5, amber, 1)
-        if self.disp is not None:
-            try:
-                self.disp.show(image.cv2image(show, bgr=True))
-            except Exception:
-                self.disp = None
-        if self.stream is not None:
-            try:
-                push_frame(self.stream, show if line is not None else frame)
-                self.count += 1
-            except Exception:
-                pass  # A disconnected viewer cannot interrupt control.
+        self.disp.show(image.cv2image(show, bgr=True))
+        self.count += 1
 
     def _run(self):
         try:
@@ -3284,11 +3451,15 @@ class S4Video:
                 if self.running and self.frames:
                     self._show(*self.frames.popleft())
         except Exception as exc:
-            print("[S4] MJPEG worker stopped", exc)
+            print("[LCD] 本地预览暂停", exc)
             self.disabled = True
 
     def put(self, frame, detections=(), selected=None, line=None, prediction=None, realtime=False):
         packet = (frame, detections, selected, line, prediction)
+        if self.active is not None and not self.running:
+            if self.active.is_alive():
+                return
+            self.active = None
         if self.active is None and not self.disabled:
             try:
                 import threading
@@ -3297,13 +3468,10 @@ class S4Video:
                 self.active = threading.Thread(target=self._run, daemon=True)
                 self.active.start()
             except Exception as exc:
-                print("[S4] MJPEG synchronous fallback", exc)
+                print("[LCD] 本地预览不可用", exc)
                 self.disabled = True
                 self.active = None
-        if self.disabled:
-            if not realtime:
-                self._show(*packet)
-        else:
+        if not self.disabled:
             self.frames.append(packet)
             self.wake.set()
 
@@ -3311,15 +3479,16 @@ class S4Video:
         if self.active is not None:
             self.running = False
             self.wake.set()
-            self.active.join()
-            self.active = None
-            self.frames.clear()
+            self.active.join(.05)
+            if not self.active.is_alive():
+                self.active = None
+                self.frames.clear()
 
 
 def main():
-    print("[w1] v1.0.48 USB 640x480 @ 30 FPS target")
+    global _pickup_gyro
+    print("[w1] v1.0.52 USB 640x480 @ 30 FPS target")
     cap = None
-    stream = None
     s4_video = None
     qr_cam = None
     usb_role_before_app = None
@@ -3334,24 +3503,18 @@ def main():
         except Exception as exc:
             print("      切HOST失败（可忽略）:", exc)
 
-        print("[1/3] 启动 WiFi 图传 ...")
-        stream = http.JpegStreamer(port=8000)
-        stream.set_html(STREAM_HTML)
-        print("      纯净画面: http://{}:8000/stream".format(stream.host()))
-        print("      start ->", stream.start())
-
-        # 初始化显示（失败不致命，降级为纯图传，避免闪退回菜单）
+        print("[1/3] 初始化本地屏幕")
         try:
             disp = display.Display()
             print("      本地显示: 可用")
         except Exception as exc:
-            print("      本地显示不可用（仅图传）:", exc)
+            print("      本地显示不可用，继续串口识别:", exc)
             disp = None
 
-        # ===== 纯采集模式：只推原图，跳过YOLO/扫码，画面干净帧率高 =====
+        # 原图采集模式只在本地屏幕显示。
         if os.path.exists(CAPTURE_FLAG):
             print("[纯采集模式] 已启用（存在 %s）" % CAPTURE_FLAG)
-            print("              只推纯原图，无识别框、无扫码流程")
+            print("              本地预览原图，无识别框、无扫码流程")
             while not app.need_exit():
                 if cap is None:
                     cap, dev = open_usb_camera(wait_seconds=3)
@@ -3370,13 +3533,13 @@ def main():
                         disp.show(image.cv2image(frame, bgr=True))
                     except Exception:
                         pass
-                # 推纯原图（无框）
-                push_frame(stream, frame)
             # 不会走到这里
             return
 
         print("[2/3] 加载 YOLO 模型 ...")
         detector, labels = load_detector()
+        if not SIM_MODE:
+            _pickup_gyro = warm_pickup()
 
         print("[3/3] 初始化 UART（扫码结果发给STM32）...")
         uart_init()
@@ -3424,12 +3587,19 @@ def main():
         pnp_token = pnp_seq = storage_seq = 0
         s4_tracker = S4Tracker()
         row = None
-        s4_video = S4Video(stream, disp)
+        s4_video = S4Video(disp)
         s4_session = None
         s4_ok = s4_full = s4_fast = s4_r2_px = 0
         s4_camera_ms = s4_vision_ms = 0.
         s4_last_mask = 0
         box_filter = DetectionBoxFilter()
+
+        def table_superseded():
+            nonlocal pending_command
+            if pending_command is None:
+                pending_command = pickup_mode_change(last_command)
+            return pending_command is not None
+
         while not app.need_exit():
             uart_camera_ready_tick()
             # ---- 轮询 STM32 模式命令（原工程流程：STM32 走到扫码点发 MODE_QR）----
@@ -3442,6 +3612,8 @@ def main():
                 mode, color = command
                 if command != last_command:
                     mode_since = pytime.monotonic()
+                    if _pickup_gyro is not None:
+                        _pickup_gyro.enable(mode in (CMD_TABLE, CMD_STAGE3, CMD_STAGE3_OBJECTS))
                     if mode in (CMD_STAGE3, CMD_STAGE3_OBJECTS):
                         pickup = PickupFrames(mode_since)
                         box_filter.tracks.clear()
@@ -3518,14 +3690,18 @@ def main():
                 if qr_cam is None:
                     # 板载相机打不开：不能停在 USB 摄像头的最后一帧，
                     # 那看起来像"没跳到扫码状态"。这里明确刷成扫码提示画面，
-                    # 并把失败原因显示到屏幕/图传上，便于现场判断。
+                    # 并把失败原因显示到本地屏幕上，便于现场判断。
                     print("      板载相机打开失败，切到扫码提示画面")
-                    show_qr_unavailable(disp, stream)
+                    show_qr_unavailable(disp)
                 else:
                     # 扫码成功 → 通过 UART 把任务码发给 STM32（显示到串口屏）
                     try:
-                        digits = qr_scan_loop(qr_cam, disp, stream, on_result=uart_send_qr,
+                        digits = qr_scan_loop(qr_cam, disp, on_result=uart_send_qr,
                                               timeout_s=max(0., qr_deadline - pytime.monotonic()))
+                    except Exception as exc:
+                        uart_scan_stop()
+                        digits = None
+                        print("[QR] 等待下一次相机请求", exc)
                     finally:
                         try:
                             qr_cam.close()
@@ -3544,8 +3720,9 @@ def main():
                     print("[扫码] 恢复USB摄像头，回到识别模式 ...")
                 continue
 
+            tracking = bool(pickup or table_token or pnp_token or ring_watch or material_nearest or _raw_watch["color"])
             if cap is None:
-                cap, dev = open_usb_camera(wait_seconds=.5 if pickup else 3)
+                cap, dev = open_usb_camera(wait_seconds=.5 if tracking else 3)
                 if cap is not None:
                     cap = LatestCamera(cap)
                     fails = 0
@@ -3555,9 +3732,9 @@ def main():
                 continue
 
             read_at = pytime.monotonic()
-            ret, frame, captured = cap.read(.040 if pickup or table_token else .25)
+            ret, frame, captured = cap.read(.040 if tracking else .25)
             read_ms = 1000 * (pytime.monotonic() - read_at)
-            if (pickup or table_token) and captured is None:
+            if tracking and captured is None:
                 # Quiescent USB reader. Service heartbeat and commands without
                 # joining a thread still in read() or consuming an old image.
                 continue
@@ -3587,10 +3764,14 @@ def main():
             if table_token:
                 # Dedicated stationary observation. Never slow the 0x11
                 # moving pickup loop, and never reuse a ring prediction.
+                # Display the new capture immediately. A pickup command can
+                # cancel the old table solve between individual rim fits.
+                s4_video.put(frame, realtime=True)
+                if table_superseded():
+                    continue
                 table_seq = (table_seq+1)&255
-                hit = _table_measure(frame, captured)
-                pending_command = pickup_mode_change(last_command)
-                if pending_command is not None:
+                hit = _table_measure(frame, captured, table_superseded)
+                if table_superseded():
                     continue
                 if _uart is not None:
                     try:
@@ -3598,7 +3779,6 @@ def main():
                             1000*(pytime.monotonic()-captured)))
                     except Exception:
                         pass
-                s4_video.put(frame, realtime=True)
                 continue
 
             # Fresh solve for each captured frame. No reuse across commands.
@@ -3615,7 +3795,7 @@ def main():
                     pickup.late += 1
                     continue
                 try:
-                    target = pickup.follow(frame, captured, _raw_watch["label"])
+                    target = pickup.measure(frame, captured, _raw_watch["label"])
                 except (cv2.error, ValueError):
                     target = None
                 if target is None:
@@ -3630,7 +3810,7 @@ def main():
                     pickup.fast += 1
                     # A queued image can finish just after YOLO. Avoid two
                     # replies in one controller tick. Include pacing in age.
-                    wait = pickup.last + S3_POLL_S - pytime.monotonic()
+                    wait = pickup.last + pickup.interval - pytime.monotonic()
                     if wait > 0:
                         pytime.sleep(wait)
                 # A switch during inference supersedes this entire result.
@@ -3640,9 +3820,12 @@ def main():
                 selected, _ = stage3_send(_raw_watch, detections, frame, captured, stage3_mode, pickup)
                 # If full inference already keeps up with the camera, use it
                 # on every frame. Never start a local track on ambiguous IDs.
-                if (target is None and slow and
+                if (target is None and slow and pytime.monotonic()-captured < S3_FOLLOW_MAX_S and
                         selected and sum(d["label"] == selected["label"] for d in detections) == 1):
                     pickup.remember(frame, selected, captured)
+                    pickup.pace(pytime.monotonic()-captured)
+                elif target is None:
+                    pickup.previous = pickup.velocity = None
             elif fast is not None:
                 observed, detections = fast
                 selected = None
@@ -3705,24 +3888,30 @@ def main():
                 s4_vision_ms += 1000*(pytime.monotonic()-captured)
             line = (row.line if row is not None else s4_tracker.line) if s4_frame else None
             prediction = s4_tracker.r2_prediction if s4_frame and row is None and pnp_token else None
-            # UART has already been written. Rendering and JPEG share one
-            # latest-only queue, including raw pickup and empty detections.
-            s4_video.put(frame, detections, selected, line, prediction, realtime=bool(stage3_mode))
+            # Avoid rendering slow, filtered coordinates over a fast target.
+            # The LCD and UART now refer to the same acquired edges.
+            if pickup and selected:
+                x0,y0,x1,y1 = selected["observed_edges"]
+                shown = dict(selected, x=x0, y=y0, w=x1-x0, h=y1-y0,
+                             cx=(x0+x1)//2, cy=(y0+y1)//2)
+                s4_video.put(frame, [shown], shown)
+            else:
+                s4_video.put(frame, detections, selected, line, prediction)
 
             frame_count += 1
             now = pytime.monotonic()
-            if now - fps_last >= (3. if s4_full+s4_fast else 5.):
+            if not pickup and now - fps_last >= (3. if s4_full+s4_fast else 5.):
                 dt = now - fps_last
                 fps = frame_count / dt
                 n = s4_full + s4_fast
                 if n:
-                    print("[S4] FPS:%.1f PnP:%.1f R2px:%.1f MJPEG:%.1f mask=%d full=%d fast=%d "
+                    print("[S4] FPS:%.1f PnP:%.1f R2px:%.1f LCD:%.1f mask=%d full=%d fast=%d "
                           "wait=%.1fms age=%.1fms" %
                           (fps, s4_ok/dt, s4_r2_px/dt, s4_video.count/dt,
                            s4_last_mask, s4_full, s4_fast, s4_camera_ms/n,
                            s4_vision_ms/n))
                 else:
-                    print("FPS:%.1f DET:%d MJPEG:%.1f" % (fps, len(detections), s4_video.count/dt))
+                    print("FPS:%.1f DET:%d LCD:%.1f" % (fps, len(detections), s4_video.count/dt))
                 s4_ok = s4_full = s4_fast = s4_r2_px = 0
                 s4_video.count = frame_count = 0
                 s4_camera_ms = s4_vision_ms = 0.
@@ -3734,6 +3923,9 @@ def main():
         print("运行异常:", exc)
     finally:
         uart_camera_not_ready()
+        if _pickup_gyro is not None:
+            _pickup_gyro.stop()
+            _pickup_gyro = None
         if s4_video is not None:
             s4_video.stop()
         if cap is not None:

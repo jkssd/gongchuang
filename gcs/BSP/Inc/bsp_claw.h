@@ -11,9 +11,7 @@
    · 夹爪总线舵机：幻尔总线（USART6, 115200），角度 0~240°
 
    ★ USART6 说明：
-     gcs 的 CubeMX 工程原本没有 USART6，现已在 Core/Src/usart.c 中
-     加入 MX_USART6_UART_Init()（PC6=USART6_TX，115200 8N1）。
-     CLAW_TX_ONLY 控制是否启用 PC7 接收。
+     PC6=USART6_TX，PC7=USART6_RX，115200 8N1，接收由 CLAW_USART6_TX_ONLY 控制。
 
    ★ 与 bus_servo.c / servo.c 的关系：
      低层协议与 PWM 实现放在 BSP/Src/chassis/bus_servo.c 与 servo.c
@@ -44,14 +42,21 @@ void car_zhuan_pan(int32_t slot);
 #define CLAW_ANGLE_JIAO      CLAW_ANGLE_OPEN
 #define CLAW_ANGLE_IDENTIFY  CLAW_ANGLE_OPEN
 
+/* 张爪、校准大张和预张按宏选择动作时长或位置反馈。发令失败返回 0。 */
+uint8_t claw_move_confirmed(uint16_t target, uint16_t duration);
+extern volatile uint8_t claw_dbg_open_wait;
+extern volatile uint16_t claw_dbg_open_target;
+extern volatile int16_t claw_dbg_open_pos;
 uint8_t claw_try_open(void);
+void claw_wait_release(void);
 void claw_release_small(void);
 void claw_set_open(void);      /* 张爪 */
 extern volatile float claw_dbg_close_angle;
 uint8_t claw_start_close(void);
 uint8_t claw_send_close(void);
 uint8_t claw_close_confirmed(void);
-uint8_t claw_grip_contact_detected(void);
+void claw_wait_closed(void);  /* 只发模式等动作时间，回读模式等本次位置确认 */
+extern volatile uint8_t claw_dbg_feedback; /* 0 空闲，1 等待，2 达标，3 夹持稳定 */
 void claw_set_close(void);     /* 合爪 */
 void claw_set_jiao(void);      /* 动态抓取预备角 */
 void claw_set_identify(void);  /* 识别姿态 */

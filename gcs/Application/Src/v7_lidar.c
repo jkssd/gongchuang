@@ -3,6 +3,7 @@
 #include "v7_lidar.h"
 #if V7_LIVE_RADAR
 #include "ops.h"
+#include "Base_motor.h"
 #include "stm32f4xx.h"
 #include <math.h>
 #include <string.h>
@@ -11,10 +12,12 @@
 #define HISTORY 96u
 #define RAD90 1.570796327f
 #define TURN 6.283185307f
-#define MIN_QUALITY 24u
+#define MIN_QUALITY 18u
+#define ACQUIRE_MM 50.f
 #define MATCH_MM 35.f
 #define FRESH_MS 280u
-#define PLAN_SWEEPS 3u
+#define CONFIRM_SWEEPS 2u
+#define PLAN_SWEEPS 3u /* include sparse distant posts before the first route */
 #define LANE_HALF_MM 150.f
 volatile V7LidarStats v7_lidar_stats;
 volatile uint8_t v7_lidar_enabled;
@@ -23,21 +26,37 @@ typedef struct {
     uint16_t expected, got;
     uint8_t active, prior, mounted;
     int16_t u,v;
+    uint32_t pair_seq,pair_tick,window_ms;
+    uint8_t pair_count,paired;
     uint8_t data[POINTS][5], seen[POINTS/8];
 } Sweep;
 static Sweep sweep[2];
 typedef struct {float x,y,h;uint32_t t;} Pose;
 static Pose history[HISTORY];
 static unsigned samples;
+static Pose still;
+volatile uint32_t v7_result_pairs[2],v7_result_rejects[2],v7_result_used[2];
 typedef struct {
     Point centre,last;
     uint32_t stamp;
-    unsigned streak,dense;
+    unsigned streak;
 } Track;
 static Track track[2][25];
+/* A 50 mm post may only span one ray at four cells. Keep these candidates
+   independent of live velocity/pose estimates, and independent per port. */
+#define FAR_MM 950.f
+typedef struct {
+    Point sample,first,centre;
+    uint32_t stamp;
+    unsigned hits,pairs,strong,spread;
+} Far;
+static Far far_track[2][25];
 static Point fixed[25]; /* published once per confirmed zone */
+/* Keep the latest real cluster per port / zone across a stream restart.
+   This also preserves evidence for SWD after the original view is cleared. */
+volatile V7LidarCandidate v7_candidates[2][25];
+volatile uint32_t v7_latest_zones[2];
 static uint32_t confirmed,sent;
-
 /* Publish one coherent sweep for each port. Never wait for the USB task
    in the motor loop. A preempted update can be read on the next tick. */
 typedef struct {
@@ -55,6 +74,13 @@ static uint32_t consumed[2],paired[2]; /* navigation task only */
 #define FIX_MAX_AGE_MS 200u
 #define PAIR_MS 40u
 
+static struct {uint32_t stamp, rays;} bend[2];
+#define BEND_CLEAR_MM 320.f
+static void no_coverage(unsigned i)
+{
+    __atomic_store_n(&bend[i].rays,0U,__ATOMIC_RELEASE);
+}
+
 static uint16_t get16(const uint8_t *d){return d[0]|((uint16_t)d[1]<<8);}
 static uint32_t get32(const uint8_t *d){return get16(d)|((uint32_t)get16(d+2)<<16);}
 static float norm2(float x,float y){return x*x+y*y;}
@@ -69,23 +95,34 @@ void v7_lidar_step(uint32_t now,float x,float y,float yaw)
         if(dt<4u)return;
         if(dt>40u)samples=0;
     }
+    if(!samples || norm2(x-still.x,y-still.y)>10.f*10.f || fabsf(wrap(yaw-still.h))>.012f)
+        still=(Pose){x,y,yaw,now};
     history[samples++%HISTORY]=(Pose){x,y,yaw,now};
 }
 
-/* Interpolate the OPS pose at the middle of this sweep. Discard scans
-   straddling an in-place turn, a gap or an incomplete pose history. */
-static int at_time(uint32_t stamp,uint32_t now,Pose *out)
+/* The protocol has a sweep frequency but no per-ray timestamps. Use
+   midpoint OPS and keep a yaw envelope for an in-place navigation turn. */
+static int at_time(uint32_t stamp,uint32_t now,Pose *out,float *arc)
 {
     unsigned n=samples<HISTORY?samples:HISTORY;
     if(n<2 || now-stamp>FRESH_MS)return 0;
     Pose live=history[(samples-1)%HISTORY],p=live;
     if(now-live.t>30u)return 0;
+    unsigned axis=v7_drive_axis;
+    int pivot=v61_transit && !axis && !v7_escaping;
+    float yaw_limit=!v7_escaping && (axis==1 || axis==2)?.065f:.025f;
+    *arc=0.f;
     for(unsigned j=1;j<n;j++){
         Pose a=history[(samples-1-j)%HISTORY];
-        if(fabsf(wrap(live.h-a.h))>.025f)return 0;
+        float angle=fabsf(wrap(live.h-a.h));
+        if(angle>yaw_limit){
+            if(!pivot || angle>.65f)return 0;
+            *arc=fmaxf(*arc,angle);
+        }
         if((int32_t)(stamp-a.t)>=0){
             float k=(float)(stamp-a.t)/(float)(p.t-a.t);
             if(k>1.f)return 0;
+            if(*arc && norm2(a.x-live.x,a.y-live.y)>25.f*25.f)return 0;
             *out=(Pose){a.x+(p.x-a.x)*k,a.y+(p.y-a.y)*k,a.h+wrap(p.h-a.h)*k,stamp};
             return 1;
         }
@@ -125,9 +162,12 @@ static void end_view(View *v)
 }
 static void missed(unsigned i)
 {
+    no_coverage(i);
     begin_view(view+i,0);
     plan_sweeps[i]=0;
+    v7_latest_zones[i]=0;
     memset(track[i],0,sizeof track[i]);
+    memset(far_track[i],0,sizeof far_track[i]);
     end_view(view+i);
 }
 void v7_lidar_reset_link(unsigned i)
@@ -136,12 +176,17 @@ void v7_lidar_reset_link(unsigned i)
     memset(sweep+i,0,sizeof sweep[i]);
     missed(i);
 }
-/* The USB owner has reset both links. Preserve only confirmed zones
-   and the set already committed to navigation across a stationary job. */
-void v7_lidar_new_leg(void)
+void v7_lidar_drop(unsigned i)
 {
-    samples=0;
-    v7_lidar_stats.speed_delta=0.f;
+    if(i>=2)return;
+    sweep[i].paired=sweep[i].active=0;
+    missed(i);++v7_lidar_stats.dropped[i];
+}
+void v7_lidar_preview(void)
+{
+    if(!samples)return;
+    Pose a=history[(samples-1)%HISTORY];
+    v7_preview_compute(a.x,a.y,a.h,__atomic_load_n(&confirmed,__ATOMIC_ACQUIRE),fixed);
 }
 void v7_lidar_mount(unsigned i,int u,int v)
 {
@@ -149,8 +194,7 @@ void v7_lidar_mount(unsigned i,int u,int v)
     sweep[i].u=u;sweep[i].v=v;sweep[i].mounted=1;
 }
 
-/* MapTask can confirm a dense front pair while the USB task is
-   publishing a third scan. Keep the first confirmed centre until MCU reset. */
+/* Keep the first confirmed centre until MCU reset, including on USB recovery. */
 static void remember(unsigned z,Point p)
 {
     uint32_t bit=1UL<<z;
@@ -163,33 +207,53 @@ static void remember(unsigned z,Point p)
     __set_PRIMASK(irq);
 }
 
-static void observe(unsigned i,int z,Point p,unsigned dense)
+static void candidate(unsigned i,int z,Point p,unsigned n,unsigned q,float span,float dx,float dy)
+{
+    /* A coherent, post-width point group is enough in a single complete
+       sweep. For a pair, require stronger returns near the cell centre. */
+    uint32_t now=view[i].stamp;
+    V7LidarCandidate old=v7_candidates[i][z];
+    v7_candidates[i][z]=(V7LidarCandidate){p,now,n,q,(uint8_t)(sqrtf(span)+.5f),dy,-dx};
+    if (n<2) return;
+    float x=remainderf(p.x,480.f), y=remainderf(p.y,480.f);
+    if (span>=10.f*10.f && span<=62.f*62.f &&
+        ((n>=3 && q>=24) || (q>=30 && norm2(x,y)<=110.f*110.f))) {
+        remember(z,p);
+        return;
+    }
+    /* Two weaker multi-ray hits may straddle a lost sweep. Only use them
+       to block a zone, never for live odometry. */
+    uint32_t dt=now-old.stamp;
+    if (old.points>=2 && dt>=60U && dt<=1200U && dist2(p,old.xy)<=ACQUIRE_MM*ACQUIRE_MM)
+        remember(z,(Point){.5f*(p.x+old.xy.x),.5f*(p.y+old.xy.y)});
+}
+
+static void observe(unsigned i,int z,Point p,uint32_t known)
 {
     View *v=&view[i];
     Track *a=&track[i][z];
     uint32_t dt=v->stamp-a->stamp,bit=1UL<<z;
-    uint32_t known=__atomic_load_n(&confirmed,__ATOMIC_ACQUIRE);
     /* A new post first establishes a reference. Reacquisition may use
        a single valid cluster, but never a prediction or a track average. */
     if((known&bit) && dist2(fixed[z],p)<=MATCH_MM*MATCH_MM){
         live[i].p[z]=p;
         live[i].mask|=bit;
     }
-    if(!a->streak || dt<60u || dt>FRESH_MS || dist2(a->centre,p)>MATCH_MM*MATCH_MM){
-        *a=(Track){p,p,v->stamp,1,dense};
+    if(!a->streak || dt<60u || dt>FRESH_MS || dist2(a->centre,p)>ACQUIRE_MM*ACQUIRE_MM){
+        *a=(Track){p,p,v->stamp,1};
         return;
     }
     if(a->streak<4u)++a->streak;
     a->centre.x+=(p.x-a->centre.x)/a->streak;
     a->centre.y+=(p.y-a->centre.y)/a->streak;
-    /* Two dense sweeps can interrupt an occupied straight. Side and rear
-       observations always need three sweeps before entering the next plan. */
-    if(a->streak>=PLAN_SWEEPS || (dense && a->dense)){
+    /* Publish a two-sweep match immediately, even between motor ticks.
+       Use the original tighter gate and third sweep for velocity feedback. */
+    if(a->streak>=CONFIRM_SWEEPS){
+        if(!(known&bit))remember(z,a->centre);
         v->visible|=bit;
         v->p[z]=a->centre;
     }
-    if(a->streak>=PLAN_SWEEPS){
-        if(!(known&bit))remember(z,a->centre);
+    if(a->streak>=3u){
         /* With a stationary post, change in projected position equals the
            OPS velocity error over the scan interval. Use only consecutive
            observations of the same post, from the same physical port. */
@@ -199,16 +263,75 @@ static void observe(unsigned i,int z,Point p,unsigned dense)
             v->vx+=vx;v->vy+=vy;++v->speeds;
         }
     }
-    a->dense=dense;a->last=p;a->stamp=v->stamp;
+    a->last=p;a->stamp=v->stamp;
 }
 
-static void cluster(unsigned i,Pose a)
+static void observe_far(unsigned i,unsigned z,uint32_t stamp,int pair,int strong)
+{
+    Far *f=&far_track[i][z];
+    Point p=f->sample;
+    unsigned dt=stamp-f->stamp;
+    if(!f->hits || dt<60u || dt>380u || f->hits>=6 ||
+       dist2(f->centre,p)>ACQUIRE_MM*ACQUIRE_MM){
+        f->first=f->centre=p;
+        f->hits=f->pairs=f->strong=f->spread=0;
+    }
+    f->stamp=stamp;
+    f->hits++;
+    f->pairs+=pair;
+    f->strong+=strong;
+    f->centre.x+=(p.x-f->centre.x)/f->hits;
+    f->centre.y+=(p.y-f->centre.y)/f->hits;
+    if(dist2(p,f->first)>=6.f*6.f)f->spread=1;
+    /* A repeating isolated pixel alone does not establish a post. */
+    if((f->hits>=2 && f->pairs && f->strong>=1) ||
+       (f->hits>=3 && f->strong>=2 && f->spread))
+        remember(z,f->centre);
+}
+
+/* Each port needs a complete, fresh sweep with usable returns. Combine
+   evidence per direction across ports. Bits 0..3 count pairs beyond the
+   bend, 4..7 veto near returns and 8..11 record individual distant rays. */
+#define BEND_VALID (1U<<12)
+static void coverage(unsigned i,const Sweep *s,const Pose *pose)
+{
+    float cx=i?V7_REAR_REF_X:START_X_MM,cy=i?V7_REAR_REF_Y:START_Y_MM;
+    unsigned once=0,bits=0,near=0,valid=0;
+    float c=pose?cosf(pose->h):0.f, sn=pose?sinf(pose->h):0.f;
+    for(unsigned j=0;j<s->got;j++){
+        const uint8_t *d=s->data[j];
+        if(d[4]<MIN_QUALITY)continue;
+        float f=(int16_t)get16(d+2)-1200.f-cy;
+        float l=(int16_t)get16(d)+cx-1200.f;
+        float rr=norm2(f,l);
+        if(rr<185.f*185.f)continue;
+        ++valid;
+        /* Only an interpolated OPS pose may discard a near echo beyond
+           the mat. During rotation retain every near veto. */
+        if(pose && rr<480.f*480.f &&
+           v7_zone(pose->x+c*f-sn*l,pose->y+sn*f+c*l)<0)continue;
+        if(rr<BEND_CLEAR_MM*BEND_CLEAR_MM){no_coverage(i);return;}
+        unsigned ray=0;
+        if(fabsf(l)<=.40f*fabsf(f))ray=f>0.f?1U:4U;
+        if(fabsf(f)<=.40f*fabsf(l))ray=l>0.f?2U:8U;
+        if(rr<480.f*480.f)near|=ray;
+        else {bits|=once&ray;once|=ray;}
+    }
+    no_coverage(i);
+    if(valid<2U)return;
+    bend[i].stamp=s->stamp;
+    __atomic_store_n(&bend[i].rays,BEND_VALID|bits|(near<<4)|(once<<8),__ATOMIC_RELEASE);
+}
+
+static void cluster(unsigned i,Pose a,float arc)
 {
     Sweep *s=&sweep[i];
     View *b=&view[i];
     float c=cosf(a.h-RAD90),sn=sinf(a.h-RAD90);
+    float ca=cosf(arc),sa=sinf(arc);
     float cx=i?V7_REAR_REF_X:START_X_MM,cy=i?V7_REAR_REF_Y:START_Y_MM;
-    uint32_t seen=0;
+    uint32_t seen=0,far_seen=0,ambiguous=0,pairs=0,strong=0;
+    uint32_t known=__atomic_load_n(&confirmed,__ATOMIC_ACQUIRE);
     uint32_t dt=a.t-b->stamp;
     begin_view(b,a.t);
     for(unsigned j=0;j<s->got;){
@@ -228,30 +351,100 @@ static void cluster(unsigned i,Pose a)
         }
         unsigned n=j-first;
         float span=norm2(r-l,t-d);
-        if(n<2 || q<MIN_QUALITY || span<6.f*6.f || span>65.f*65.f)continue;
+        if(q<MIN_QUALITY || (n>1 && (span<6.f*6.f || span>65.f*65.f)))continue;
         float u=(float)sx/n,v=(float)sy/n;
         float du=u-s->u,dv=v-s->v,range=sqrtf(norm2(du,dv));
-        if(range<65.f)continue;
+        if(range<65.f || (n==1 && range<FAR_MM))continue;
         float k=V7_POST_RADIUS/range;
         float dx=1200.f-u-k*du-cx,dy=v+k*dv-1200.f-cy;
         if(norm2(dx,dy)<185.f*185.f)continue;
+        /* OPS at sweep midpoint + yaw-rotated displacement from the
+           calibrated centre of the car to the centre of the post. */
         Point p={a.x+c*dx-sn*dy,a.y+sn*dx+c*dy};
         int z=zone_of(p,range);
-        if(z<0 || (seen&(1UL<<z)))continue;
-        seen|=1UL<<z;
+        if(z<0)continue;
+        if(arc>0.f){
+            /* During pivoting a wide bearing uncertainty must not put a
+               single return in the adjacent aisle or beyond the map. */
+            float rx=p.x-a.x,ry=p.y-a.y;
+            Point lo={a.x+ca*rx+sa*ry,a.y+ca*ry-sa*rx};
+            Point hi={a.x+ca*rx-sa*ry,a.y+ca*ry+sa*rx};
+            if(zone_of(lo,range)!=z || zone_of(hi,range)!=z)continue;
+        }
+        uint32_t bit=1UL<<z;
+        if(range>=FAR_MM && !(known&bit)){
+            ambiguous|=far_seen&bit;
+            far_seen|=bit;
+            far_track[i][z].sample=p;
+            if(n>1)pairs|=bit;
+            if(q>=24)strong|=bit;
+        }
+        if(n==1) {
+            if(!(seen&bit))candidate(i,z,p,n,q,span,dx,dy);
+            continue;
+        }
+        candidate(i,z,p,n,q,span,dx,dy);
+        if(seen&bit)continue;
+        seen|=bit;
         ++v7_lidar_stats.cloud[i];
-        observe(i,z,p,n>=3 && q>=30u);
+        observe(i,z,p,known);
     }
-    for(unsigned z=0;z<25;++z)if(!(seen&(1UL<<z)))track[i][z].streak=0;
+    for(unsigned z=0;z<25;++z){
+        uint32_t bit=1UL<<z;
+        if(!(seen&bit))track[i][z].streak=0;
+        if(ambiguous&bit)far_track[i][z].hits=0;
+        else if(far_seen&bit)observe_far(i,z,a.t,!!(pairs&bit),!!(strong&bit));
+    }
     /* A clear field is valid data too. Count complete, pose-matched
        sweeps, never HELLOs, partial scans or a previous job's views. */
     if(dt<60u || dt>FRESH_MS)plan_sweeps[i]=0;
     if(plan_sweeps[i]<PLAN_SWEEPS)++plan_sweeps[i];
+    v7_latest_zones[i]=seen|far_seen;
     end_view(b);
 }
 
-/* Only complete SCAN_BEGIN / POINTS / END sweeps are evidence. The
-   module's multi-turn RESULT and grid messages cannot add a post. */
+/* Each port delivers GRID before RESULT. The grid belongs to the radar's
+   calibration frame. Transform the associated CENTRE (no radius offset)
+   to OPS before assigning a moving car's world zone. Never use a 14-scan
+   position as an instantaneous measurement for wheel or yaw correction. */
+static void result(unsigned i,const uint8_t *d,unsigned n,uint32_t now)
+{
+    Sweep *s=&sweep[i];
+    unsigned count=s->pair_count;
+    if(!s->paired || n<8 || get32(d)!=s->pair_seq || now-s->pair_tick>120U ||
+       d[4]!=14 || d[5]>1 || d[6] || d[7]!=count || n!=8+8*count){
+        s->paired=0;
+        ++v7_result_rejects[i];return;
+    }
+    s->paired=0;
+    ++v7_result_pairs[i];
+    if(!samples)return;
+    Pose a=history[(samples-1)%HISTORY];
+    if(now-a.t>30U)return;
+    float c=cosf(a.h-RAD90),sn=sinf(a.h-RAD90);
+    float cx=i?V7_REAR_REF_X:START_X_MM,cy=i?V7_REAR_REF_Y:START_Y_MM;
+    for(unsigned j=0;j<count;j++){
+        const uint8_t *b=d+8+8*j;
+        if(b[4]<3 || b[4]>14 || b[5]<40 || b[5]>100 || !get16(b+6))continue;
+        float u=(int16_t)get16(b),v=(int16_t)get16(b+2);
+        float dx=1200.f-u-cx,dy=v-1200.f-cy;
+        float range=sqrtf(norm2(u-s->u,v-s->v));
+        if(range<65.f || norm2(dx,dy)<185.f*185.f)continue;
+        Point p={a.x+c*dx-sn*dy,a.y+sn*dx+c*dy};
+        int z=zone_of(p,range);
+        if(z<0)continue;
+        V7LidarCandidate m=v7_candidates[i][z];
+        if(m.points && now-m.stamp<=FRESH_MS && dist2(m.xy,p)<=65.f*65.f){
+            /* Motion can smear the batch centre. Prefer the timestamped ray. */
+            p=m.xy;
+        }else if(now-still.t>=s->window_ms && b[4]>=7 && b[5]>=60){
+            v7_candidates[i][z]=(V7LidarCandidate){p,a.t,get16(b+6),b[5],0,dy,-dx};
+        }else continue;
+        remember(z,p);
+        ++v7_result_used[i];
+    }
+}
+
 void v7_lidar_frame(unsigned i,const link_message_t *m,uint32_t now)
 {
     if(i>=2 || !v7_lidar_enabled || !sweep[i].mounted)return;
@@ -261,13 +454,23 @@ void v7_lidar_frame(unsigned i,const link_message_t *m,uint32_t now)
     if(n<4)return;
     uint32_t seq=get32(d);
     switch(m->type) {
+    case LINK_EVT_OBSTACLE_GRID:
+        s->paired=0;
+        if(n<5 || n!=5u+d[4] || d[4]>27 || !s->prior || seq!=s->last ||
+           s->active || now-s->stamp>FRESH_MS){++v7_result_rejects[i];return;}
+        for(unsigned j=5;j<n;j++)if(d[j]>24 && d[j]!=255){++v7_result_rejects[i];return;}
+        s->pair_tick=now;s->pair_seq=seq;s->pair_count=d[4];s->paired=1;
+        return;
+    case LINK_EVT_RESULT:result(i,d,n,now);return;
     case LINK_EVT_SCAN_BEGIN: {
-        s->active=0;
+        s->paired=s->active=0;
         if(n!=14 || get16(d+10)>POINTS)goto bad;
         if(s->prior && (int32_t)(seq-s->last)<=0)return;
         if(s->prior && seq-s->last!=1u)missed(i);
         unsigned f=get16(d+8);
-        s->stamp=now-((f>=20 && f<=200)?5000u/f:83u);
+        if(f<20 || f>200)f=60;
+        s->window_ms=140000u/f;
+        s->stamp=now-5000u/f;
         s->seq=seq;s->expected=get16(d+10);s->got=0;
         memset(s->seen,0,sizeof s->seen);s->active=1;
         return;
@@ -291,16 +494,18 @@ void v7_lidar_frame(unsigned i,const link_message_t *m,uint32_t now)
         s->active=0;s->last=seq;s->prior=1;
         ++v7_lidar_stats.scans[i];
         Pose a;
-        if(!at_time(s->stamp,now,&a)){
+        float arc;
+        if(!at_time(s->stamp,now,&a,&arc)){
             missed(i);++v7_lidar_stats.dropped[i];return;
         }
-        cluster(i,a);
+        coverage(i,s,&a);
+        cluster(i,a,arc);
         return;
     }
     default:return;
     }
 bad:
-    s->active=0;missed(i);++v7_lidar_stats.dropped[i];
+    v7_lidar_drop(i);
 }
 
 static int report(unsigned z,Point p)
@@ -312,15 +517,62 @@ static int report(unsigned z,Point p)
     return rc==1;
 }
 
-/* Called only when already stopped at an original planning boundary. */
-void v7_lidar_sync(void)
+/* The USB producer only records evidence. MapTask alone publishes it.
+   A confirmed post survives a lost view and a change of direction. */
+static uint32_t pending_zones(void)
 {
-    uint32_t mask=__atomic_load_n(&confirmed,__ATOMIC_ACQUIRE)&~sent;
+    return __atomic_load_n(&confirmed,__ATOMIC_ACQUIRE)&~sent;
+}
+
+int v7_lidar_corner_clear(float radius,int turn,uint32_t now)
+{
+    if(!v7_lidar_enabled || !radius || v7_changed())return 0;
+    /* An occupied exit vetoes a proposed arc. During the arc, pass the
+       actual confirmed centre to the same stop/recovery path as a straight. */
+    uint32_t danger=pending_zones()&v7_bend_zones;
+    if(danger){
+        if(!turn){
+            unsigned z=__builtin_ctz(danger);
+            if(report(z,fixed[z]))++v7_lidar_stats.alerts;
+        }
+        return 0;
+    }
+    unsigned rays=0,singles=0,need=radius>0.f?1U:4U;
+    if(turn)need|=(turn>0)==(radius>0.f)?2U:8U;
+    for(unsigned i=0;i<2;i++){
+        unsigned mask=__atomic_load_n(&bend[i].rays,__ATOMIC_ACQUIRE);
+        if(!(mask&BEND_VALID) || ((mask>>4)&need) || now-bend[i].stamp>FRESH_MS)return 0;
+        rays|=(mask&15U)|(singles&(mask>>8));
+        singles|=(mask>>8)&15U;
+    }
+    if((rays&need)!=need)return 0;
+    Point here={ops_x,ops_y};
+    for(unsigned j=0;j<v7_map.n;j++)
+        if(dist2(here,v7_map.p[j])<BEND_CLEAR_MM*BEND_CLEAR_MM)return 0;
+    uint32_t mask=__atomic_load_n(&confirmed,__ATOMIC_ACQUIRE);
     while(mask){
         unsigned z=__builtin_ctz(mask);
-        report(z,fixed[z]);
+        if(dist2(here,fixed[z])<BEND_CLEAR_MM*BEND_CLEAR_MM)return 0;
         mask&=mask-1;
     }
+    return 1;
+}
+
+int v7_lidar_sync(void)
+{
+    uint32_t mask=pending_zones();
+    if(!mask)return 0;
+    /* A side return in our own cell must not trap the planner at a pivot.
+       Keep it pending until we leave, or it becomes a direct threat below. */
+    int here=v7_zone(ops_x,ops_y);
+    if(here>=0)mask&=~(1UL<<here);
+    int changed=0;
+    while(mask){
+        unsigned z=__builtin_ctz(mask);
+        changed|=report(z,fixed[z]);
+        mask&=mask-1;
+    }
+    return changed;
 }
 
 static int stable(View *v,uint32_t version)
@@ -429,25 +681,40 @@ int v7_lidar_fix(uint32_t now,uint32_t leg_start,V7PoseDelta *delta)
     return 1;
 }
 
-/* ux,uy are the actual travel unit vector, including reverse. A post behind, to the side or past this endpoint cannot brake. */
+/* ux,uy follow actual travel, including reverse. Also check cells the
+   current straight will enter. Leave side streets for the next plan. */
 void v7_lidar_front(float ux,float uy,float remaining,uint32_t now)
 {
     if(!v7_lidar_enabled || !(remaining>0.f))return;
     float x=ops_x,y=ops_y;
-    for(unsigned i=0;i<2;i++){
-        View *v=&view[i];
-        uint32_t ver=__atomic_load_n(&v->version,__ATOMIC_ACQUIRE);
-        if((ver&1u) || now-v->stamp>FRESH_MS)continue;
-        uint32_t mask=v->visible&~sent;
+    /* Also test confirmed centres between sweeps. A turn, lost frame or
+       USB scheduling gap can replace the live view before this tick. */
+    for(unsigned i=0;i<=2;i++){
+        View *v=i<2?&view[i]:NULL;
+        uint32_t ver=v?__atomic_load_n(&v->version,__ATOMIC_ACQUIRE):0;
+        if(v && ((ver&1u) || now-v->stamp>FRESH_MS))continue;
+        uint32_t mask=v?(v->visible&~sent):pending_zones();
         while(mask){
             unsigned z=__builtin_ctz(mask);
-            Point p=v->p[z];
-            if(!stable(v,ver))break;
+            Point p=v?v->p[z]:fixed[z];
+            if(v && !stable(v,ver))break;
             float dx=p.x-x,dy=p.y-y,along=dx*ux+dy*uy;
-            if(along>0.f && along<=remaining && fabsf(dx*uy-dy*ux)<=LANE_HALF_MM){
-                /* Two dense scans ahead may trigger avoidance before the
-                   third sweep. Save that position even if we turn away. */
-                remember(z,p);
+            int ahead=along<=remaining && fabsf(dx*uy-dy*ux)<=LANE_HALF_MM;
+            unsigned axis=v7_drive_axis;
+            if(!v7_escaping && ((axis==1 && fabsf(ux)>.95f) ||
+                                (axis==2 && fabsf(uy)>.95f))){
+                /* All cells on this signed segment, including the entire
+                   end cell. In the current cell only block a direct threat. */
+                int cell=axis==1?v7_zone(p.x,v7_track_offset):v7_zone(v7_track_offset,p.y);
+                int end=axis==1?v7_zone(x+copysignf(remaining,ux),v7_track_offset):
+                                v7_zone(v7_track_offset,y+copysignf(remaining,uy));
+                float d=axis==1?dx*copysignf(1.f,ux):dy*copysignf(1.f,uy);
+                if((int)z!=v7_zone(x,y))
+                    ahead=cell==(int)z && d>0.f && (d<=remaining || end==(int)z);
+            }
+            if(along>0.f && ahead){
+                /* Preserve a front observation across a turn or USB pause. */
+                if(v)remember(z,p);
                 if(report(z,fixed[z]))++v7_lidar_stats.alerts;
             }
             mask&=mask-1;

@@ -39,9 +39,17 @@ static s4_point_t first_fix;
 static float first_yaw;
 static uint8_t have_first;
 static uint8_t recovery_observe_only, recovery_slow, profile;
-/* Reset only when entering a new job, never on a fresh camera token. */
+/* RowAlignment has one centre lock per camera request token. */
 static uint8_t center_only;
 static float search_mm;
+/* Retries clear s4_dbg. Retain the first motion failure for SWD inspection. */
+enum { R2_JUMP=1, R2_SEARCH, R2_OBSERVE=6 };
+static volatile struct {
+    uint32_t ms;
+    s4_point_t position, target;
+    uint8_t fault, detail;
+} s4_first_stop;
+static volatile uint32_t s4_servo_frames;
 
 /* Both ring stations. A missing R2 bit is different from a missing UART reply.
    A new fix requires 3 agreeing observations, never 3 extrapolations. */
@@ -121,11 +129,23 @@ static s4_point_t ops_to_body(s4_point_t xy, float h)
 
 static uint8_t fail(uint8_t why)
 {
+    if (why!=21U && !s4_first_stop.fault) {
+        s4_first_stop.ms=HAL_GetTick();
+        s4_first_stop.position=pos();
+        s4_first_stop.target=track.target;
+        s4_first_stop.fault=why;
+    }
     Motor_Stop();
     BSP_VISION_Idle();
     s4_dbg.fault = why;
     s4_dbg.ready = 0U;
     return 0U;
+}
+
+static uint8_t motion_error(uint8_t detail)
+{
+    if (!s4_first_stop.fault) s4_first_stop.detail=detail;
+    return fail(25U);
 }
 
 static float wrap(float a) { return atan2f(sinf(a), cosf(a)); }
@@ -298,7 +318,7 @@ static uint8_t reject_jump(s4_point_t point, uint32_t stamp)
     else if (track.mismatch < S4_JUMP_FRAMES) ++track.mismatch;
     track.jump_latest = stamp;
     if (track.mismatch >= S4_JUMP_FRAMES && stamp-track.jump_started >= S4_JUMP_MS)
-        return fail(25U);
+        return motion_error(R2_JUMP);
     return 1U;
 }
 
@@ -323,7 +343,7 @@ static void stop_search(void)
     }
 }
 
-/* Only fresh partial detections before the first triple can cause motion.
+/* Only fresh partial detections with no current centre lock can cause motion.
    Silence, ambiguous input and direction changes brake before proceeding. */
 static uint8_t search_step(float gyro)
 {
@@ -345,8 +365,7 @@ static uint8_t search_step(float gyro)
     const float speed=length(dir);
     if (!speed) return fail(22U);
     const float along=(moved.x*dir.x+moved.y*dir.y)/speed;
-    const float across=(moved.x*dir.y-moved.y*dir.x)/speed;
-    if (along < -4.f || fabsf(across)>10.f) return fail(25U);
+    if (along < -4.f) return motion_error(R2_SEARCH);
     if (along > track.best+.5f) { track.best=along; track.progress=now; }
     if (now-track.progress>1000U) return fail(26U);
     const float w=fmaxf(-.25f,fminf(.25f,5.f*angle_error()-.22f*gyro));
@@ -377,8 +396,19 @@ static uint8_t sample_r2(float *gyro, uint8_t *updated)
     track.reply = m.rx_ms;
     s4_dbg.mask = m.mask;
     const uint32_t stamp = m.rx_ms - m.age_ms - S4_WIRE_MS;
-    if (!center_only && m.action==VIS_CENTER && m.boxes==3U) {
-        /* Latch even when the current outer edge cannot yet be solved. */
+    /* 只在相机明确退回缺圆搜索时撤销旧定位。空帧、断流及单个有效
+       中圈都不触发搜索。搜索方向和累计行程仍由原控制器管理。 */
+    if (center_only && m.action>=VIS_RIGHT && m.action<=VIS_BACK &&
+        !m.mask && m.boxes && m.boxes<3U) {
+        center_only=0U;
+        track.locked=track.suspect=track.mismatch=track.map_verified=0U;
+        track.fixes=track.line_samples=0U;
+        track.still_since=HAL_GetTick();
+    }
+    /* The UART mailbox can skip the triple while we are driving. A valid
+       R2 from the same token also proves the camera acquired the row. */
+    if (!center_only && m.action==VIS_CENTER &&
+        (m.boxes==3U || (m.mask & R2_MASK))) {
         center_only=1U;
         stop_search();
     }
@@ -416,59 +446,86 @@ static uint8_t sample_r2(float *gyro, uint8_t *updated)
     return 1U;
 }
 
-/* Only the raised R2 calibration may command the chassis. Returning from
-   here always leads to a stopped observation, never directly to transfer. */
+/* During alignment the current R2 is the position reference. Project the
+   observation at capture time, then use OPS only for motion since that frame.
+   A stalled lateral encoder cannot leave an entire leg open-loop. */
+static void follow_r2(const vision_pnp_t *m)
+{
+    uint32_t stamp=m->rx_ms-m->age_ms-S4_WIRE_MS;
+    s4_pose_t at;
+    if (m->action!=VIS_CENTER || !(m->mask & R2_MASK) ||
+        (int32_t)(stamp-track.stamp)<=0 || !pose_at(stamp,&at)) return;
+    const s4_point_t uv={.1f*m->u10[R2_INDEX],.1f*m->v10[R2_INDEX]};
+    const s4_point_t goal=add(at.xy,image_to_ops(uv,at.yaw));
+    /* The same ring may drift in OPS when a wheel slips. Exclude an
+       isolated switch to another print, one full 150 mm pitch away. */
+    float dt=fminf(.30f,.001f*(stamp-track.stamp));
+    if (length(sub(goal,track.target)) > S4_INNOVATION_MM+2.f*S4_MAX_SPEED*dt ||
+        length(sub(goal,track.origin)) > S4_MAX_FIRST_MM) {
+        ++s4_dbg.rejected;
+        return;
+    }
+    observe_heading(m,&at);
+    track.target=goal;
+    track.stamp=stamp;
+    track.fix_yaw=at.yaw;
+    s4_dbg.mask=m->mask;
+    s4_dbg.goal=goal;
+    ++s4_servo_frames;
+}
+
+/* This loop neither releases the claw nor writes an OPS coordinate. A
+   stopped, independent observation still closes the station calibration. */
 static uint8_t drive(float vmax)
 {
-    s4_point_t start = pos(), path = sub(track.target,start);
-    float total = length(path);
-    float best = total + 80.f * fabsf(angle_error());
-    uint32_t began = HAL_GetTick(), progress = began;
-    if (!isfinite(total) || total > S4_MAX_FIRST_MM) return fail(24U);
-    while (HAL_GetTick() - began < 9500U)
+    float total=length(sub(track.target,pos()));
+    float best=total+80.f*fabsf(angle_error());
+    uint32_t began=HAL_GetTick(),progress=began;
+    if (!isfinite(total) || total>S4_MAX_FIRST_MM) return fail(24U);
+    while (HAL_GetTick()-began<9500U)
     {
         float gyro;
-        /* Consume replies only for link health. Neither hints nor PnP can
-           move this target until a new, stationary observation. */
-        vision_pnp_t heartbeat;
-        if (BSP_VISION_PnPRead(&heartbeat)) track.reply=heartbeat.rx_ms;
+        vision_pnp_t m;
+        const uint8_t received=BSP_VISION_PnPRead(&m);
         if (!feedback(&gyro)) return fail(20U);
         record_pose();
-        s4_dbg.using_ops=1U;
-        s4_dbg.history_age_ms=HAL_GetTick()-track.stamp;
-        s4_dbg.travel_mm=track.pose[track.head].travel-track.travel_at_fix;
-        const uint32_t now = HAL_GetTick();
-        const s4_point_t here = pos(), delta = sub(track.target,here), moved = sub(here,start);
-        const float dist = length(delta), yaw = angle_error();
-        s4_dbg.residual = residual();
-        if (now-track.reply > S4_REPLY_MS) return fail(21U);
-        /* A reversed sign or a swapped axis must not run a complete leg. */
-        if (total > S4_POSITION_MM &&
-            ((moved.x*path.x + moved.y*path.y) < -4.f*total ||
-             fabsf(moved.x*path.y - moved.y*path.x) > 10.f*total ||
-             length(moved) > total + 10.f)) return fail(25U);
-        if (s4_dbg.travel_mm > S4_MAX_FIRST_MM+10.f ||
-            length(sub(here,track.origin))>S4_MAX_FIRST_MM+2.f) return fail(24U);
-        if (dist <= S4_POSITION_MM && fabsf(yaw) <= S4_YAW_TOL_RAD) return 1U;
-        {
-            const s4_point_t fl = ops_to_body(delta,ops_jiao);
-            const float wmax = recovery_slow ? .25f : S4_MAX_W;
-            const float w = fmaxf(-wmax, fminf(wmax, 5.f*yaw - .22f*gyro));
-            const float remaining_error = dist + 80.f * fabsf(yaw);
-            float gain = 0.f;
-            if (remaining_error + .6f < best) { best = remaining_error; progress = now; }
-            if (now-progress > 1000U) return fail(26U);
-            if (dist > S4_POSITION_MM)
-            {
-                const float speed = recovery_slow ? S4_RECOVERY_SPEED :
-                                    (dist < 25.f ? S4_FINE_SPEED : vmax);
-                const float closing = (delta.x*track.velocity.x+delta.y*track.velocity.y)/dist;
-                const float remaining=dist-fminf(.5f*dist,S4_BRAKE_S*fmaxf(0.f,closing));
-                gain = fminf(4.8f*remaining, speed)/dist;
+        const uint32_t now=HAL_GetTick();
+        if (received) {
+            track.reply=m.rx_ms;
+            if (m.action>=VIS_RIGHT && m.action<=VIS_BACK && !m.mask &&
+                m.boxes && m.boxes<3U) {
+                center_only=0U; /* resume partial-row alignment on fresh hints */
+                return 1U;
             }
-            if (!v7_guard(here.x,here.y,ops_jiao,gain*fl.x,gain*fl.y,w,.18f)) return fail(24U);
-            base_control(gain*fl.x,gain*fl.y,w);
+            follow_r2(&m);
         }
+        s4_dbg.using_ops=1U;
+        s4_dbg.history_age_ms=now-track.stamp;
+        s4_dbg.travel_mm=track.pose[track.head].travel-track.travel_at_fix;
+        if (now-track.stamp>S4_FRESH_MS) return fail(21U);
+        const s4_point_t here=pos(),delta=sub(track.target,here);
+        const float dist=length(delta),yaw=angle_error();
+        s4_dbg.residual=residual();
+        if (s4_dbg.travel_mm>S4_MAX_FIRST_MM+10.f ||
+            length(sub(here,track.origin))>S4_MAX_FIRST_MM+2.f) return fail(24U);
+        if (dist<=S4_POSITION_MM && fabsf(yaw)<=S4_YAW_TOL_RAD) return 1U;
+        const s4_point_t fl=ops_to_body(delta,ops_jiao);
+        const float wmax=recovery_slow ? .25f : S4_MAX_W;
+        const float w=fmaxf(-wmax,fminf(wmax,5.f*yaw-.22f*gyro));
+        const float remaining_error=dist+80.f*fabsf(yaw);
+        float gain=0.f;
+        if (remaining_error+.6f<best) { best=remaining_error; progress=now; }
+        if (now-progress>1000U) return fail(26U);
+        if (dist>S4_POSITION_MM) {
+            const float speed=recovery_slow ? S4_RECOVERY_SPEED :
+                              (dist<25.f ? S4_FINE_SPEED : vmax);
+            const float closing=(delta.x*track.velocity.x+delta.y*track.velocity.y)/dist;
+            const float remaining=dist-fminf(.5f*dist,S4_BRAKE_S*fmaxf(0.f,closing));
+            const float kp=fminf(4.8f,600.f/(50.f+s4_dbg.history_age_ms));
+            gain=fminf(kp*remaining,speed)/dist;
+        }
+        if (!v7_guard(here.x,here.y,ops_jiao,gain*fl.x,gain*fl.y,w,.18f)) return fail(24U);
+        base_control(gain*fl.x,gain*fl.y,w);
         base_pose_delay(10U);
     }
     return fail(27U);
@@ -492,7 +549,7 @@ static uint8_t observe_r2(void)
         if (track.have_reply && now-track.reply > S4_REPLY_MS) return fail(21U);
         base_pose_delay(10U);
     }
-    return fail(track.have_reply ? 22U : 21U);
+    return fail(track.have_reply && HAL_GetTick()-track.reply <= S4_REPLY_MS ? 22U : 21U);
 }
 
 void S4_Clear(void)
@@ -520,8 +577,7 @@ static uint8_t centered(void)
 }
 
 /* Recheck the stopped position from disjoint frames before committing a map
-   reference. A missing second group never blocks an already valid local fix.
-   A confirmed displacement goes through the normal fine positioning loop. */
+   reference. A confirmed displacement goes through the normal fine positioning loop. */
 static uint8_t check_stopped_fix(void)
 {
     const uint32_t start = HAL_GetTick();
@@ -534,6 +590,7 @@ static uint8_t check_stopped_fix(void)
         float gyro;
         base_pose_delay(10U);
         if (!sample_r2(&gyro,&updated)) return 0U;
+        if (!center_only) return 3U; /* Lost lock. Resume search, never drive to the old fix. */
         if (!updated || HAL_GetTick()-track.still_since < S4_STILL_MS) continue;
         s4_dbg.residual = residual();
         if (!centered()) return 2U;
@@ -541,7 +598,9 @@ static uint8_t check_stopped_fix(void)
             track.line_stamp == track.stamp && length(sub(track.target,first)) <= S4_AGREE_MM;
         return 1U;
     }
-    /* No map update on a dropout. Reject evidence of motion or a conflicting fix. */
+    /* Silence must not release the arm using a fix from before the stop.
+       With live replies, keep the original missing-ring handling. */
+    if (HAL_GetTick()-track.reply > S4_FRESH_MS) return fail(21U);
     if (track.suspect || track.mismatch || track.still_since != start ||
         !centered())
         return fail(22U);
@@ -550,10 +609,11 @@ static uint8_t check_stopped_fix(void)
 
 static uint8_t calibrate_from_rest(uint8_t observe_only)
 {
-    float previous = 0.f, previous_yaw = 0.f;
     uint8_t pass;
     record_pose();
     s4_dbg.state = 2U;
+    /* A new token resets the camera's lock, including after a UART gap. */
+    center_only=0U;
     BSP_VISION_PnPBegin(profile);
     for (pass=0U; pass<S4_MAX_PASSES; ++pass)
     {
@@ -564,6 +624,7 @@ static uint8_t calibrate_from_rest(uint8_t observe_only)
         {
             const uint8_t checked = check_stopped_fix();
             if (!checked) return 0U;
+            if (checked == 3U) continue;
             aligned = checked == 1U;
         }
         if (aligned)
@@ -577,12 +638,12 @@ static uint8_t calibrate_from_rest(uint8_t observe_only)
             return 1U;
         }
         const float error = length(s4_dbg.residual);
-        if (observe_only) return fail(25U);
-        if (pass && error > previous+3.f &&
-            fabsf(wrap(ops_jiao - previous_yaw)) <= S4_YAW_TOL_RAD) return fail(25U);
-        previous = error;
-        previous_yaw = ops_jiao;
+        if (observe_only) return motion_error(R2_OBSERVE);
         if (!drive(!recovery_slow && error>35.f ? S4_MAX_SPEED : S4_FINE_SPEED)) return 0U;
+        /* Recheck at rest using a new group of frames. Only the camera's
+           same-token spatial lock survives, never a moving world target. */
+        track.locked=track.suspect=track.mismatch=track.map_verified=0U;
+        track.hint=VIS_WAIT;
     }
     return fail(28U);
 }
@@ -590,8 +651,9 @@ static uint8_t calibrate_from_rest(uint8_t observe_only)
 uint8_t S4_Calibrate(float heading_deg, uint8_t stacked)
 {
     S4_Clear();
-    center_only=0U;
     search_mm=0.f;
+    s4_first_stop.fault=s4_first_stop.detail=0U;
+    s4_servo_frames=0U;
     profile=stacked ? PNP_LOADED : PNP_EMPTY;
     base_pose_poll();
     track.origin = pos();

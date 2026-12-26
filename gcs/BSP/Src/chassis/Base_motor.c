@@ -7,9 +7,13 @@
 #include "v7_config.h"
 #include "v7_lidar.h"
 #include "usart.h"
+#include "cmsis_os.h"
 #include <string.h>
 
 uint8_t v6_slow_route, v61_transit;
+volatile float v7_corner_radius;
+volatile uint32_t v7_bend_count, v7_bend_interrupted;
+volatile int v7_bend_last_zone=-1;
 volatile unsigned v7_drive_axis;
 float v7_track_offset;
 volatile uint8_t v613_nav_reason;
@@ -344,6 +348,14 @@ static float ang_norm(float e)
 /* 陀螺仪基准及最新反馈。 */
 static float fused_heading,last_heading_offset;
 static float yaw_base = 0.0f;
+static float yaww;  // 最新相对角，启动扫转结束后与基准一同更新
+#if V7_LIVE_RADAR
+void base_scan_reference(void)
+{
+    yaw_base = ang_norm(yaw_base - V7_BOOT_OFFSET_DEG);
+    yaww = V7_BOOT_OFFSET_DEG;
+}
+#endif
 static float gyro_bias_dps = 0.0f;                // 上电静止采样得到的Z轴角速度零偏
 static float gyro_z = 0.0f;                      // 滤波后的Z轴角速度，rad/s
 static uint32_t gyro_time = 0;                   // 上次成功读取时间
@@ -422,7 +434,6 @@ uint8_t is_yaw_ready(void)
 //------------------------------------------------------------------------------------------------------------------
 static float yaw_rel(void)
 {
-    static float yaww = 0.0f;                       // 最近一次有效读数（限频/失败时原样返回它）
     static uint32_t last_poll = 0;                  // 上次真正读陀螺仪的时刻
     static uint8_t polled = 0;                      // 是否已读过至少一次（首次调用不限频）
     uint32_t now = HAL_GetTick();
@@ -554,7 +565,10 @@ void base_pose_delay(uint32_t ms)
         {
             break;
         }
-        HAL_Delay(1); // 包含I2C耗时；不是循环ms次再额外增加采集时间。
+        /* Give the lower-priority USB worker this existing idle interval.
+           The deadline above still uses elapsed milliseconds. */
+        if (osKernelGetState()==osKernelRunning) osDelay(1U);
+        else HAL_Delay(1);
     } while (HAL_GetTick() - start < ms);
 }
 
@@ -665,7 +679,7 @@ void base_track_control(float vx, float vy)
 //  @param             target 目标场地朝向（°）
 //  @Sample usage:     turn_to_head(target);
 //------------------------------------------------------------------------------------------------------------------
-uint8_t turn_to_head(float target)
+static uint8_t turn_limited(float target, float spin_limit)
 {
     // 1. 清掉上一段运动。target是场地绝对朝向，单位度。
     Motor_Stop();
@@ -676,7 +690,6 @@ uint8_t turn_to_head(float target)
         return 0;
     }
     target = ang_norm(target);
-    const float spin_limit = v6_slow_route ? V7_SLOW_RAD_S : TURN_WMAX;
     uint32_t t0 = HAL_GetTick();
     uint8_t ok = 0;
     float head = head_deg, err = 0.0f, gyro = 0.0f;
@@ -684,6 +697,8 @@ uint8_t turn_to_head(float target)
        +/-180. A drift correction applied on the last leg is common to both. */
     float start=v61_transit ? head0+yaw_rel() : 0.f;
     float request=ang_norm(target-start);
+    const int corner=v7_zone(ops_x,ops_y);
+    int rolling=0;
     const int trim=v61_transit && fabsf(request)<=5.f;
 
     // 2. 反复读航向、算角差；每拍等待期间也会更新陀螺仪和定位。
@@ -715,8 +730,21 @@ uint8_t turn_to_head(float target)
         float limit=trim?fminf(.55f,spin_limit):spin_limit;
         w=fmaxf(-limit,fminf(limit,w));
 
-        /* 原地转向只输出角速度，不叠加前后或侧向速度。 */
-        car_vel_out(0.f,0.f,w,0,drive_acc);
+        /* Roll only through a validated outer elbow. Loss of coverage
+           finishes this turn in place; no side velocity and no re-arming. */
+        if (v7_corner_radius!=0.f) {
+            if (!v61_transit || v7_zone(ops_x,ops_y)!=corner ||
+                !v7_lidar_corner_clear(v7_corner_radius,0,HAL_GetTick())) {
+                v7_corner_radius=0.f;
+                if (rolling) ++v7_bend_interrupted;
+                if (v7_changed()) {v613_nav_reason=NAV_INVALID;break;}
+            } else if (!rolling && w!=0.f) {
+                rolling=1;
+                v7_bend_last_zone=corner;
+                ++v7_bend_count;
+            }
+        }
+        car_vel_out(v7_corner_radius*fabsf(w),0.f,w,0,drive_acc);
     }
 
     // 6. 到角度、超时、反馈失效都从这里急停；记账保留最后实测角度。
@@ -734,6 +762,34 @@ uint8_t turn_to_head(float target)
     if (!ok && !v613_nav_reason) v613_nav_reason = NAV_TIMEOUT;
     return ok;
 }
+
+uint8_t turn_to_head(float target)
+{
+    return turn_limited(target, v6_slow_route ? V7_SLOW_RAD_S : TURN_WMAX);
+}
+
+#if V7_LIVE_RADAR
+uint8_t base_scan_turn(float target)
+{
+    v7_corner_radius=0.f;
+    for (unsigned i=0; i<2; ++i) {
+        if (!turn_limited(target,V7_BOOT_SCAN_RAD_S)) return 0U;
+        base_pose_delay(100U);
+        const float rel=yaw_rel();
+        float rate;
+        if (!yaw_rate_cached(&rate) || !ops_pose_fresh()) return 0U;
+        if (fabsf(rate)<=.08f && fabsf(ang_norm(head0+rel-target))<=V6_SPIN_TRIM_DEG) {
+            /* 仅在实测到角并停稳后归零。保留开机静止采样的角速度零偏。 */
+            yaw_base=ang_norm(yaw_base+rel);
+            yaww=0.f;
+            head_deg=head0=target;
+            fused_heading=target*0.01745329252f;
+            return 1U;
+        }
+    }
+    return 0U;
+}
+#endif
 
 #define GOTO_KPXY       0.65f // 横向位置P，RPM/mm；小段对位时同时纠正XY
 #define GOTO_KPW        8.0f  // 角度P：角差rad转换为旋转命令rad/s
@@ -819,7 +875,7 @@ static float turn_speed_step(float speed, float target, float dt)
 /* The wheel centre follows a fixed map line. u is the signed direction
    of travel (possibly reverse), n=(-uy,ux). Only the along-line profile
    decides completion. PI and yaw feedback do not insert extra waypoints. */
-typedef struct {float lateral,bias,yaw,rate;} TrackControl;
+typedef struct {float lateral,bias,yaw,rate,sent_x,sent_y;} TrackControl;
 volatile float v7_cross_mm,v7_yaw_deg,v7_correction_mm_s,v7_correction_rad_s;
 static float bound_sym(float v,float limit)
 {
@@ -886,6 +942,8 @@ static void track_output(TrackControl *r,float ux,float uy,float cross,float v,
                                speed_limit/fmaxf(1.f,hypotf(f,l))));
     v7_cross_mm=cross;v7_yaw_deg=yaw*57.2957795f;
     v7_correction_mm_s=r->lateral*scale;v7_correction_rad_s=r->rate*scale;
+    r->sent_x=vx*scale;
+    r->sent_y=vy*scale;
     car_vel_out(f*scale,l*scale,r->rate*scale,0,acc);
 }
 
@@ -969,6 +1027,8 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
         v7_trace_begin(ops_x,ops_y,tx,ty,card);
     }
     float ux = tx - ops_x, uy = ty - ops_y;
+    const int leaving_bay=launch && tx==V7_SCAN_X;
+    float left_x=-ux,left_y=-uy;
     if (v61_transit && (drift_on || (!launch && !v7_escaping && ((card&1)?ux!=0.f:uy!=0.f)))) {
         v7_leg_detail=5;
         v613_nav_reason=NAV_INVALID;
@@ -1050,6 +1110,14 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
     best_rem=len;
     const uint32_t initial_epoch=ops_discontinuities();
 
+    /* MapTask supplies a signed approach distance only for a real elbow.
+       Select the tangent in the final part of the corner cell, never at
+       the beginning of a merged multi-cell straight. */
+    float cut=0.f;
+    int consider=endpoint && !launch && fabsf(zhuan_r)==V7_BEND_MM;
+    float sign_radius=copysignf(V7_BEND_MM,ux*cosf(thdeg*pi/180.f)+uy*sinf(thdeg*pi/180.f));
+    int side=zhuan_r>0.f?1:-1;
+
     // ==================== 2. 每拍梯形速度、横向P和角度PD ====================
     while (1)
     {
@@ -1091,13 +1159,9 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
         else if (!ops_pose_fresh()) v613_nav_reason = NAV_STALE;
         if (v613_nav_reason != NAV_OK) { failed=1U; break; }
         if (v61_transit && !drift) {
-            if (move && !at_line) {
-                if (launch) v7_lidar_front(ux,uy,rem,now);
-                else {
-                    float c=cosf(h),s=sinf(h),dir=copysignf(1.f,ux*c+uy*s);
-                    v7_lidar_front(c*dir,s*dir,rem,now);
-                }
-            }
+            /* Use the signed world segment (including reverse), so yaw
+               correction cannot project an adjacent aisle into this one. */
+            if (move && !at_line) v7_lidar_front(ux,uy,rem,now);
             int changed=v7_changed();
             int safe=!changed;
             if (safe && v7_point_mode && endpoint) {
@@ -1116,6 +1180,28 @@ uint8_t goto_xy_ops(float tx, float ty, float thdeg, float zhuan_r, uint8_t drif
                 v613_nav_reason=NAV_INVALID; failed=1U; break;
             }
         }
+        if (leaving_bay) {
+            /* 仅开局朝 -X、-Y 斜退。任一轴到线就结束斜移，不能用另一轴
+               的欠量继续横移。按上一拍限幅后的指令和实际拍长限制累计行程，
+               只用于提前减速和收尾，不回写 OPS，下一段仍按实测位置直行。 */
+            left_x-=fabsf(control.sent_x)*(.001f*dt);
+            left_y-=fabsf(control.sent_y)*(.001f*dt);
+            if (ux<0.f && uy<0.f) {
+                rem=fminf(rem,fminf(-dx,left_x)/(-ux));
+                rem=fminf(rem,fminf(-dy,left_y)/(-uy));
+            } else rem=0.f;
+        }
+        /* A scan can finish between control ticks. Re-evaluate throughout
+           the approach window. Never start cutting late or after a veto. */
+        if (cut) {
+            if (!v7_lidar_corner_clear(sign_radius,side,now)) cut=0.f;
+        } else if (consider && rem<=110.f && rem>60.f &&
+                   v7_zone(ops_x,ops_y)==v7_zone(tx,ty) &&
+                   v7_lidar_corner_clear(sign_radius,side,now)) {
+            consider=0;
+            cut=V7_BEND_MM;
+        }
+        rem-=cut;
         if (move && !at_line && rem>stop_mm) {
             if (rem < best_rem-3.f) { best_rem=rem; last_progress=now; }
             else if (now-last_progress>=650U) { v613_nav_reason=NAV_NO_PROGRESS; failed=1U; break; }

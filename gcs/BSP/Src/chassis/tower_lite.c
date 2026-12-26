@@ -1,6 +1,7 @@
 #include "tower_lite.h"
 #include "v7_config.h"
 #include "Base_motor.h"
+#include "servo.h"
 #include "X_V2_TLL.h"
 #include "cmsis_os2.h"
 
@@ -957,9 +958,12 @@ uint8_t tower_place_turn_and_retract(void)
     return tower_move_planar(-TL_TRAY_BASE_MOTOR_DEG, TL_TRAY_PUSH_DEG, 1U);
 }
 
-uint8_t tower_place_return_to_zero(void)
+uint8_t tower_place_return_to_zero(uint8_t next_ring)
 {
     if (!tower_grasp_recover_to_top()) return 0U;
+    /* 爪已离盘。PWM 转位和原来的回旋、平推回位并行，不占用电机串口。 */
+    if (next_ring && !servo_tray_index(next_ring - 1U) &&
+        !servo_tray_index(next_ring - 1U)) return 0U;
     /* Only the turntable returns to zero. The slide stays clear of its end stop. */
     return tower_move_planar(TL_BASE_HOME_DEG, V7_PUSH_WORK_MIN_DEG, 0U);
 }

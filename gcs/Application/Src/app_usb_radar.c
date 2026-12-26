@@ -15,6 +15,8 @@
 #if V7_LIVE_RADAR
 #include "ops.h"
 #include "Base_motor.h"
+#include "FreeRTOS.h"
+#include "task.h"
 #endif
 #define radar_delay(ms) osDelay(ms)
 #endif
@@ -48,6 +50,7 @@ typedef struct {
     uint8_t cmd, ack, reply, waiting, index;
 #if V7_LIVE_RADAR
     uint8_t stream, have_state, cloud, argument;
+    uint32_t scan_since;
 #endif
 } Port;
 static Port ports[PORTS];
@@ -71,65 +74,37 @@ void v7_usb_in_nak(uint8_t channel)
 
 #if V7_LIVE_RADAR
 extern osThreadId_t defaultTaskHandle;
-static uint8_t launched, parked = 1U, restore_irq;
-static volatile uint8_t resync;
-volatile uint32_t v7_usb_pauses, v7_usb_resumes;
-volatile uint32_t v7_usb_timing_errors; /* Watch only, never a station fault. */
+#define V7_USB_BULK_DONE 2U
+static volatile uint8_t anchored;
+volatile uint32_t v7_usb_timing_errors;
 
-/* The USB worker owns only HCD and the radar decoders. It never takes a
-   motor lock. Initially it waits for the first plan with HCD uninitialised.
-   Keep pending USB events intact and mask only the USB interrupt at a job. */
-void v7_usb_park(void)
+/* Only wake on useful completions. Never parse, wait or issue motion from IRQ. */
+void HAL_HCD_HC_NotifyURBChange_Callback(HCD_HandleTypeDef *h,uint8_t ch,HCD_URBStateTypeDef state)
 {
-    if (!parked) {
-        /* vTaskSuspend removes the worker from the ready/delay list.
-           On this single core it cannot touch HCD after this returns. */
-        if (osThreadSuspend(defaultTaskHandle) != osOK ||
-            osThreadGetState(defaultTaskHandle) != osThreadBlocked)
-            ++v7_usb_timing_errors;
-        restore_irq = NVIC_GetEnableIRQ(OTG_FS_IRQn) != 0U;
-        resync = 1U;
-        parked = 1U;
-        ++v7_usb_pauses;
-    }
-    NVIC_DisableIRQ(OTG_FS_IRQn);
-    if (NVIC_GetEnableIRQ(OTG_FS_IRQn)) ++v7_usb_timing_errors;
-    v7_lidar_enabled = 0U;
+    if (state==URB_DONE && ch<4U && h==H && v7_usb.stage==7U &&
+        v7_lidar_enabled && defaultTaskHandle)
+        (void)osThreadFlagsSet(defaultTaskHandle,V7_USB_BULK_DONE);
 }
 
-/* Called by MapTask only. A reroute on an active leg must not stop the
-   stream, clear the confirmation history, or wait for another warm-up. */
+/* Launch once. The bridge and heartbeat run even while the tower homes.
+   Until the starting pose is anchored we collect scans but no map evidence. */
+void v7_usb_start(void)
+{
+    if (v7_lidar_enabled) return;
+    v7_lidar_enabled=1U;
+    if (!defaultTaskHandle ||
+        (osThreadFlagsSet(defaultTaskHandle,V7_USB_PREPARE)&osFlagsError)) {
+        v7_lidar_enabled=0U;
+        ++v7_usb_timing_errors;
+    }
+}
+
 uint32_t v7_usb_begin_plan(void)
 {
-    if (!v61_transit || !defaultTaskHandle) {
-        ++v7_usb_timing_errors;
-        return 0U;
-    }
-    if (!parked) return 0U;
-    parked = 0U;
-    if (!launched) {
-        v7_lidar_enabled = 1U;
-        if (osThreadFlagsSet(defaultTaskHandle,V7_USB_PREPARE) & osFlagsError) {
-            v7_lidar_enabled = 0U;
-            parked = 1U;
-            ++v7_usb_timing_errors;
-            return 0U;
-        }
-        launched = 1U;
-        ++v7_usb_resumes;
-        return V7_USB_FIRST_PLAN_MS;
-    }
-    /* Keep the old cloud hidden until restart_after_station resets both
-       decoders. The USB owner then re-establishes each stream. */
-    if (restore_irq) NVIC_EnableIRQ(OTG_FS_IRQn);
-    if (osThreadResume(defaultTaskHandle) != osOK) {
-        NVIC_DisableIRQ(OTG_FS_IRQn);
-        parked = 1U;
-        ++v7_usb_timing_errors;
-        return 0U;
-    }
-    ++v7_usb_resumes;
-    return V7_USB_NEXT_PLAN_MS;
+    if (!v61_transit || !v7_lidar_enabled) return 0U;
+    if (anchored) return V7_USB_NEXT_PLAN_MS;
+    anchored=1U;
+    return V7_USB_FIRST_PLAN_MS;
 }
 #endif
 
@@ -442,15 +417,19 @@ static int poll_port(unsigned i, uint32_t now)
     unsigned out = 2*i, in = out+1;
     Port *p = &ports[i];
     volatile V7UsbPortInfo *s = &v7_usb.port[i];
+    uint8_t completed[64];
+    unsigned received=0;
     if (p->rx_pending) {
         HCD_URBStateTypeDef rx = HAL_HCD_HC_GetURBState(H, in);
         if (rx == URB_DONE) {
             unsigned n = HAL_HCD_HC_GetXferCount(H, in);
             if (n > p->rx_mps) return bulk_error(in, rx);
             s->rx_bytes += n;
-            link_decoder_feed(&p->decoder, p->rx, n, event, p);
-            s->good_frames = p->decoder.good_frames;
-            s->bad_frames = p->decoder.bad_frames;
+            received=n;
+            memcpy(completed,p->rx,n);
+#if V7_LIVE_RADAR
+            if (n) v7_usb.last_rx_ms[i]=now;
+#endif
         } else if (rx != URB_IDLE && rx != URB_NOTREADY && rx != URB_NYET) {
             return bulk_error(in, rx);
         }
@@ -465,11 +444,10 @@ static int poll_port(unsigned i, uint32_t now)
         }
 #endif
     }
-    /* The connection task expects only query replies and ACKs. Avoid a stream
-     * of NAK interrupts between transactions and on unprobed interfaces.
-     * A pending transfer remains owned by HCD until it has completed. */
+    /* Arm the next CH344 transfer BEFORE decoding this one. RX stays open
+       across ACK, STATUS, HELLO and heartbeat, even with no TX pending. */
 #if V7_LIVE_RADAR
-    if (!p->rx_pending && (p->stream || p->waiting)) {
+    if (!p->rx_pending) {
 #else
     if (!p->rx_pending && p->waiting) {
 #endif
@@ -479,6 +457,14 @@ static int poll_port(unsigned i, uint32_t now)
         p->rx_since = now;
         p->rx_pending = 1;
     }
+    if (received) {
+        link_decoder_feed(&p->decoder,completed,received,event,p);
+        s->good_frames=p->decoder.good_frames;
+        s->bad_frames=p->decoder.bad_frames;
+    }
+#if V7_LIVE_RADAR
+    if (p->stream && ending[i].payload_length && now-end_time[i]>=12U) finish_scan(p);
+#endif
     if (p->tx_len) {
         HCD_URBStateTypeDef tx = HAL_HCD_HC_GetURBState(H, out);
         if (tx == URB_DONE) {
@@ -503,13 +489,23 @@ void v7_usb_radar_run(void)
         /* USART3 and its DMA stay at priority 5. */
         HAL_NVIC_SetPriority(OTG_FS_IRQn,6U,0U);
 #endif
-        if (HAL_HCD_Start(H) != HAL_OK) Error_Handler();
+        if (H->State!=HAL_HCD_STATE_READY || HAL_HCD_Start(H) != HAL_OK) {
+            v7_usb.stage=8U;
+            v7_usb.error=15U;
+            ++v7_usb.usb_errors;
+            HAL_HCD_DeInit(H);
+            radar_delay(500U);
+            MX_USB_OTG_FS_HCD_Init();
+            continue;
+        }
         v7_usb.stage = 1;
         while (!connected()) {
             detach = 0;
             radar_delay(10u);
         }
 #if V7_LIVE_RADAR
+        memset(ending,0,sizeof ending);
+        v7_usb.live_mask = 0U;
         v7_lidar_reset_link(0);v7_lidar_reset_link(1);
 #endif
         memset(ports, 0, sizeof ports);
@@ -522,27 +518,44 @@ void v7_usb_radar_run(void)
         if (!error) {
             v7_usb.stage = 7;
             v7_usb.error = 0;
+#if V7_LIVE_RADAR
+            uint32_t previous=HAL_GetTick();
+#endif
             while (connected() && !error) {
                 uint32_t now = v7_usb.ms;
 #if V7_LIVE_RADAR
-                if (resync) restart_after_station(now);
-                if (v7_lidar_enabled && ops_pose_fresh())
-                    v7_lidar_step(now,ops_x,ops_y,ops_jiao);
+                if(now-previous>v7_usb.max_service_gap_ms)v7_usb.max_service_gap_ms=now-previous;
+                previous=now;
+                if (anchored && ops_pose_fresh()) {
+                    /* MapTask can preempt the reader. Sample the three words together. */
+                    taskENTER_CRITICAL();
+                    float x=ops_x,y=ops_y,h=ops_jiao;
+                    taskEXIT_CRITICAL();
+                    v7_lidar_step(now,x,y,h);
+                }
 #endif
-                for (unsigned i = 0; !error && i < PORTS; ++i) {
+                /* Enumerate all four interfaces, service the two mounted
+                   radars on every pass, including turns and plan changes. */
 #if V7_LIVE_RADAR
-                    if (resync) break;
+                for (unsigned i = 0; !error && i < 2U; ++i) {
+
+#else
+                for (unsigned i = 0; !error && i < PORTS; ++i) {
 #endif
                     error = poll_port(i, now);
                 }
 #ifdef V7_USB_PAIRED_STANDALONE
                 while (now == HAL_GetTick()) __WFI();
+#elif V7_LIVE_RADAR
+                if (!error && anchored && ops_pose_fresh()) v7_lidar_preview();
+                (void)osThreadFlagsWait(V7_USB_BULK_DONE,osFlagsWaitAny,1U);
 #else
                 radar_delay(1u);
 #endif
             }
         }
         v7_usb.ready_mask = 0;
+        v7_usb.live_mask = 0;
         if (connected() && error) {
             v7_usb.error = error;
             ++v7_usb.usb_errors;

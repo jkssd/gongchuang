@@ -116,7 +116,8 @@ uint8_t tower_travel_pose(uint8_t tray);
 uint8_t tower_confirm_tray_pose(void);
 uint8_t tower_place_turn_and_retract(void);
 uint8_t tower_place_lower(void);
-uint8_t tower_place_return_to_zero(void);
+/* 1..3 preselect the next tray slot after lifting. Zero keeps this slot. */
+uint8_t tower_place_return_to_zero(uint8_t next_ring);
 void tower_sheng_move(float sheng_deg);
 
 /* 三轴同时动作（底座/升降/前后），非阻塞，不等待 */

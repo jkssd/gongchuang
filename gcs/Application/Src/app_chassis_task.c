@@ -66,9 +66,6 @@
    下列四个 TEST 全为 0 时跑图。只开一个则跳过导航，执行同一个工作位函数。
    ================================================================== */
 #define APP_GRAB_CYCLE_COUNT  3U
-#define APP_HOLD_WINDOW_PX   14
-#define APP_HOLD_FRAMES       5U
-#define APP_HOLD_CHECK_MS   900U
 #define APP_GRAB_DRY_RUN     0U   /* 启用夹爪和夹持确认。 */
 #define APP_STAGE2_TEST         0  /* 扫码 */
 #define APP_STAGE3_TEST         0  /* 原料区独立测试 */
@@ -86,7 +83,7 @@
 #if APP_TOWER_MANUAL_MEASURE && !APP_STAGE4_TEST
 #error Select the stage-four station test for tower measurement
 #endif
-#define APP_FOLLOW_TIMEOUT_MS 20000U    /* includes turntable wait */
+#define APP_FOLLOW_TIMEOUT_MS 20000U    /* tracking an acquired colour */
 
 #define APP_SIM_MODE         0
 
@@ -104,7 +101,7 @@
 #define APP_BACK(x,y,th)        goto_xy_back((x),(y),(th))
 #endif
 /* ===== 跑图节奏 ===== */
-#define NAV_START_DELAY_MS  5000U    /* 上电后等多久开始跑，留出放车/松手时间 */
+#define NAV_START_DELAY_MS  5000U    /* 塔吊回零时间，双雷达模式在此期间转动底盘。 */
 
 /* 失能指令重发（APP_CHASSIS_MOVE_ENABLE=0 时用） */
 #define RELEASE_ROUNDS   8U
@@ -176,7 +173,6 @@ volatile uint8_t v613_parked_poll;
 static volatile uint8_t pose_poll_busy, boot_failed;
 volatile uint8_t app_dbg_stage4_warning, app_dbg_stage4_home_warning;
 volatile uint32_t app_dbg_stage4_rechecks, app_dbg_stage4_home_rechecks;
-volatile uint32_t app_dbg_grab_verify_failures = 0U;
 volatile uint32_t app_dbg_map_stage  = 0;  /* MapTask 进度：1=等定位 2=等塔吊回零 3=起跑倒计时 4=跑图中 9=跑完 */
 
 /* ===== 硬件在环仿真开关 =====
@@ -199,6 +195,7 @@ static void boot_abort(uint8_t reason)
 #if V7_LIVE_RADAR
 #include "v7_usb_radar.h"
 #endif
+#define APP_BOOT_SCAN (V7_LIVE_RADAR && APP_CHASSIS_MOVE_ENABLE && !APP_STATION_TEST && !APP_HE_CAL_MODE && !APP_SIM_MODE)
 #define ROUTE_LEN v7_len
 volatile uint8_t app_dbg_raw_count;
 volatile uint32_t v6_run_ms;
@@ -277,13 +274,37 @@ static uint8_t reject_leg(uint32_t detail,float yaw)
     return NAV_INVALID;
 }
 
+/* The approach may stop one radius before a planned outside pivot.
+   Measure the actual tangent point. A trim, retry or late arrival cannot
+   turn a normal pivot into a rolling turn. */
+static float bend_at(const wp_t *w,unsigned i,float x,float y,float yaw)
+{
+    if (i>=v7_len || w!=&route[i]) return 0.f;
+    float r=v7_corner_arc(i,x,y,yaw);
+    if (!r) return 0.f;
+    float a=route[i-1].th*.01745329252f;
+    float dx=w->x-x,dy=w->y-y;
+    float along=dx*cosf(a)+dy*sinf(a);
+    int turn=remainderf(w->th-route[i-1].th,360.f)>0.f?1:-1;
+    /* The outer lane can still carry its keep-out offset at the tangent.
+       Preserve the original tolerance towards the forbidden square. */
+    float outside=route[i-1].axis==1 ? (y-w->y)*copysignf(1.f,w->y)
+                                      : (x-w->x)*copysignf(1.f,w->x);
+    if (fabsf(along-r)>7.f || outside < -7.f || outside > V7_KEEP_OUT_MM ||
+        !v7_lidar_corner_clear(r,turn,HAL_GetTick())) return 0.f;
+    return along;
+}
+
+static uint8_t rolling_leg;
 /* Retry navigation only. Never rewind a QR, grab or completed ring job. */
 static uint8_t route_motion(const wp_t *w, uint32_t epoch)
 {
     const uint8_t slow=v6_slow_route;
     uint8_t aligned=0U;
     v7_leg_detail=0U;
-    v7_trace_begin(0,0,0,0,-1);
+    rolling_leg=0U;
+    /* Keep the measured entry line available for a mid-arc retreat. */
+    if (!w->spin) v7_trace_begin(0,0,0,0,-1);
     for (uint8_t attempt=0U; ; ++attempt) {
         base_pose_poll();
         v613_nav_reason=NAV_OK;
@@ -337,18 +358,25 @@ static uint8_t route_motion(const wp_t *w, uint32_t epoch)
                  !v7_live_clear(x,y,X,Y,h,w->spin,delta))) v613_nav_reason=reject_leg(2,delta);
         else if (!straight && !w->spin && fabsf(delta)>1.0f) v613_nav_reason=reject_leg(1,delta);
         else if (w->spin) {
-            /* 跑图所有转点均先走到位，再原地转向。 */
+            v7_corner_radius=attempt?0.f:bend_at(w,app_dbg_map_idx-1U,x,y,yaw);
+            rolling_leg=v7_corner_radius!=0.f;
             ok=turn_to_head(w->th);
+            v7_corner_radius=0.f;
         }
         else {
+            float bend=0.f;
             if (w->axis!=V7_LAUNCH) {
+                unsigned i=app_dbg_map_idx;
+                if (!attempt && i && i<v7_len && w==&route[i-1] &&
+                    v7_corner_arc(i,w->x,w->y,w->th)!=0.f)
+                    bend=copysignf(V7_BEND_MM,remainderf(route[i].th-w->th,360.f));
                 v7_trace_begin(x,y,X,Y,h);
                 v7_trace_bearing(yaw);
             }
             v7_track_offset=w->axis==1?w->y:w->x;
             if (parking) v6_slow_route=1;
             v7_drive_axis=w->axis;
-            ok=goto_xy_ops(X,Y,w->th,0.f,0U,0.f);
+            ok=goto_xy_ops(X,Y,w->th,bend,0U,0.f);
             v7_drive_axis=0U;
             if (ok && w->dwell && fabsf(remainderf(ops_jiao*57.2957795f-w->th,360.f))>V6_SPIN_TRIM_DEG)
                 ok=turn_to_head(w->th);
@@ -402,10 +430,13 @@ static void plan_from_ops(unsigned phase,int repair)
    plan_from_ops，不允许它改变 USB 任务状态。 */
 static void start_transfer(unsigned phase,int repair)
 {
+    v7_preview_target(phase);
     app_dbg_map_phase=phase;
     app_dbg_map_stage=4U;
     v61_transit=1U;
-#if V7_LIVE_RADAR
+#if V7_MANUAL_OBSTACLES
+    v7_fixture();
+#elif V7_LIVE_RADAR
     /* 首次和每次工作结束后先收新帧。等待期间继续更新 OPS 并让出 CPU。
        单路缺帧时仍沿用所有已确认的障碍，行驶中继续接收。 */
     const uint32_t budget=app_sim_nav ? 0U : v7_usb_begin_plan();
@@ -467,7 +498,14 @@ refresh_map: ;
        the special one-way exit. Never unmask it in the global search. */
     if (v7_repair(x,y,heading,phase)) {v613_retry=0;return 1;}
     if (v7_plan_error==2 && (v7_blocked&(1UL<<a))) {
-        if (w->spin || w->axis==V7_LAUNCH || v7_prepare_escape(x,y,heading)!=1) goto unsafe;
+        /* A newly occupied corner cannot be a search origin. Restore the
+           entry bearing, then use the normal checked retreat to its neighbour. */
+        if (w->spin) {
+            if (!rolling_leg || !i || !turn_to_head(route[i-1].th)) goto unsafe;
+            base_pose_delay(V7_SETTLE_MS);
+            x=get_x();y=get_y();heading=ops_jiao*57.2957795f;
+        }
+        if (w->axis==V7_LAUNCH || v7_prepare_escape(x,y,heading)!=1) goto unsafe;
         Point p=v7_return_point;
         int dest=v7_zone(p.x,p.y);
         if (v7_changed() && interrupted++<V7_POSTS && route_reacquire(epoch,NAV_INVALID,3U))
@@ -606,14 +644,21 @@ void APP_PoseTask(void *argument)
     app_dbg_pose_stage = 4;
 
     /* 启动测量轮编码器与 TIM7 1ms 采样，锚定起始坐标 */
-    qi_dian(START_X_MM, START_Y_MM, START_HEAD_DEG);
+    float boot_head=START_HEAD_DEG;
+#if APP_BOOT_SCAN
+    if (!app_sim_nav) {
+        base_scan_reference();
+        boot_head+=V7_BOOT_OFFSET_DEG;
+    }
+#endif
+    qi_dian(START_X_MM, START_Y_MM, boot_head);
     for (unsigned n=0; !ops_is_ready(); ++n)
     {
         if (boot_failed || n>=5U) {boot_abort(20);osThreadExit();return;}
         app_dbg_stage4_warning = 20U;
         ++app_dbg_stage4_rechecks;
         osDelay(200U);
-        qi_dian(START_X_MM, START_Y_MM, START_HEAD_DEG);
+        qi_dian(START_X_MM, START_Y_MM, boot_head);
     }
     app_dbg_pose_stage = 5;
 
@@ -641,40 +686,6 @@ void APP_PoseTask(void *argument)
 }
 
 /* ===== 跑图任务（MapTask）：按工作流程逐阶段移动 ===== */
-#if !APP_GRAB_DRY_RUN && !CLAW_TX_ONLY
-static uint8_t app_verify_held_material(float return_distance)
-{
-    uint8_t stable = 0U;
-    uint32_t began = HAL_GetTick();
-    uint32_t last_sample = vision_raw_rx_ms;
-    float start_x = get_x();
-    float start_y = get_y();
-    while (HAL_GetTick() - began < APP_HOLD_CHECK_MS && !APP_BACK_FAILED())
-    {
-        BSP_VISION_Poll();
-        if (vision_raw_new && vision_raw_rx_ms != last_sample)
-        {
-            vision_raw_new = 0U;
-            last_sample = vision_raw_rx_ms;
-            if (vision_raw_found &&
-                vision_raw_dx >= -APP_HOLD_WINDOW_PX && vision_raw_dx <= APP_HOLD_WINDOW_PX &&
-                vision_raw_dy >= -APP_HOLD_WINDOW_PX && vision_raw_dy <= APP_HOLD_WINDOW_PX)
-            {
-                if (stable < APP_HOLD_FRAMES) stable++;
-                /* When the return requires movement, check the target remains with the gripper. */
-                if (stable >= APP_HOLD_FRAMES &&
-                    (return_distance <= 20.0f || hypotf(get_x() - start_x, get_y() - start_y) >= 12.0f))
-                    return 1U;
-            }
-            else
-                stable = 0U;
-        }
-        base_pose_delay(10U);
-    }
-    return 0U;
-}
-#endif
-
 /* Set the same starting pose at the material station in either mode,
    using the references already established by the startup tasks. */
 static uint8_t app_prepare_stage3(void)
@@ -717,21 +728,33 @@ static int table_fix(TableFix *out)
 {
     base_pose_delay(70U);
     const float x=ops_x,y=ops_y,h=ops_jiao;
-    const uint32_t epoch=ops_discontinuities(),start=HAL_GetTick();
+    const uint32_t epoch=ops_discontinuities();
+    uint32_t start=HAL_GetTick(),reply=start;
     unsigned n=0;
     s4_point_t sum={0};
     float sz=0;
     uint32_t last=0,first=0;
     vision_pnp_t m;
     BSP_VISION_TableBegin();
-    while (HAL_GetTick()-start<800U) {
+    for (;;) {
+        const uint32_t now=HAL_GetTick();
+        if (now-start>=800U) {
+            /* Fresh empty frames keep the original optional correction.
+               A silent link gets a new token, never a stale reference. */
+            if (now-reply<=250U) break;
+            start=now;
+            n=0;sum=(s4_point_t){0};sz=0;
+            BSP_VISION_TableBegin();
+        }
         base_pose_delay(10U);
         if (!ops_pose_fresh() || epoch!=ops_discontinuities() ||
             hypotf(ops_x-x,ops_y-y)>1.5f || fabsf(remainderf(ops_jiao-h,6.2831853f))>.004f) break;
-        if (!BSP_VISION_TableRead(&m) || m.mask!=2U || m.age_ms>=200U) continue;
+        if (!BSP_VISION_TableRead(&m) || m.age_ms>=200U) continue;
         uint32_t stamp=m.rx_ms-m.age_ms-2U;
         if ((int32_t)(stamp-start)<0 || (n && (int32_t)(stamp-last)<=0) ||
             HAL_GetTick()-stamp>230U) continue;
+        reply=m.rx_ms;
+        if (m.mask!=2U) continue;
         float f=-.1f*m.u10[1],l=.1f*m.v10[1],z=.1f*m.u10[2];
         if (hypotf(f,l)>260.f || z<150.f || z>600.f) continue;
         float X=x+cosf(h)*f-sinf(h)*l,Y=y+sinf(h)*f+cosf(h)*l;
@@ -774,6 +797,7 @@ static uint8_t app_run_grab_cycles(const uint8_t colors[3], const uint8_t rings[
         table_recheck(&ref,&valid);
         return 1U;
     }
+
     const float approach_x = get_x();
     const float approach_y = get_y();
     const float approach_heading = ops_jiao * (180.0f / 3.14159265f);
@@ -782,14 +806,14 @@ static uint8_t app_run_grab_cycles(const uint8_t colors[3], const uint8_t rings[
     unsigned tries=0;
     while (app_dbg_grab_cycles < APP_GRAB_CYCLE_COUNT)
     {
-        if (++tries>6 || (!servo_tray_index(rings[app_dbg_grab_cycles] - 1U) &&
-            !servo_tray_index(rings[app_dbg_grab_cycles] - 1U)))
+        /* Only the first slot has not already been selected during arm return. */
+        if (++tries>6 || (app_dbg_grab_cycles == 0U &&
+            !servo_tray_index(rings[0] - 1U) && !servo_tray_index(rings[0] - 1U)))
         {
             app_dbg_map_stage = 88U;
             break;
         }
-        if (app_dbg_grab_cycles != 0U && !APP_GRAB_DRY_RUN)
-            claw_set_jiao();
+        /* 上一件放盘时已确认预张到位，回臂后直接追下一件。 */
         /* Dynamic pickup starts from the current extended pose. The vision
            tracker reads the push encoder and controls both tracking axes. */
         app_dbg_map_stage = 80U;
@@ -802,9 +826,6 @@ static uint8_t app_run_grab_cycles(const uint8_t colors[3], const uint8_t rings[
             break;
         }
 
-#if !APP_GRAB_DRY_RUN && !CLAW_TX_ONLY
-        float return_distance = hypotf(get_x() - approach_x, get_y() - approach_y);
-#endif
         app_dbg_map_stage = 90U;
         if (!APP_BACK_START(approach_x, approach_y, approach_heading))
         {
@@ -812,31 +833,6 @@ static uint8_t app_run_grab_cycles(const uint8_t colors[3], const uint8_t rings[
             app_dbg_map_stage = 89U;
             break;
         }
-
-#if !APP_GRAB_DRY_RUN && !CLAW_TX_ONLY
-        if (!app_verify_held_material(return_distance))
-        {
-            if (!APP_BACK_WAIT())
-            {
-                app_dbg_map_stage = 89U;
-                break;
-            }
-            /* Contact was checked at closure. Check it again after the
-               return when the jaws obscure the held object in the image. */
-            if (!claw_grip_contact_detected())
-            {
-                app_dbg_grab_verify_failures++;
-                if (!tower_place_return_to_zero())
-                {
-                    app_dbg_map_stage = 88U;
-                    break;
-                }
-                claw_set_jiao();
-                base_pose_delay(350U);
-                continue;
-            }
-        }
-#endif
 
         /* The tray moves with the chassis. Overlap lowering with return,
            but never release before both have completed. */
@@ -868,19 +864,19 @@ static uint8_t app_run_grab_cycles(const uint8_t colors[3], const uint8_t rings[
                 tower_lite_stop();
                 break;
             }
-            osDelay(CLAW_RELEASE_MS);
+            claw_wait_release();
         }
 
         app_dbg_map_stage = 87U;
-        /* 最后一件留在料盘上方。只有回到取料视角才能复测转盘。 */
-        const uint8_t leave_on_tray = !APP_STATION_TEST && !app_sim_nav &&
-            app_dbg_grab_cycles + 1U == APP_GRAB_CYCLE_COUNT;
-        if (!(leave_on_tray ? tower_grasp_recover_to_top() : tower_place_return_to_zero()))
+        /* 每件底盘都已回到原料区规划终点。前两件回臂追料，末件在盘上抬至顶端。 */
+        const unsigned next = app_dbg_grab_cycles + 1U;
+        const uint8_t next_ring = next < APP_GRAB_CYCLE_COUNT ? rings[next] : 0U;
+        const uint8_t leave_on_tray = !APP_STATION_TEST && !app_sim_nav && next==APP_GRAB_CYCLE_COUNT;
+        if (!(leave_on_tray ? tower_grasp_recover_to_top() : tower_place_return_to_zero(next_ring)))
         {
             app_dbg_map_stage = 88U;
             break;
         }
-        if (!leave_on_tray) table_recheck(&ref,&valid);
         app_dbg_grab_cycles++;
         ++app_dbg_raw_count;
         if (app_dbg_grab_cycles == APP_GRAB_CYCLE_COUNT)
@@ -912,19 +908,21 @@ static uint8_t app_run_stage3(uint8_t batch)
     return ok;
 }
 
+/* Only the original QR search window may move the chassis. */
+static volatile uint32_t qr_search_start;
 static uint8_t app_scan_task_code(void)
 {
     uint32_t cnt_before = app_dbg_qr_cnt;
 
     base_pose_delay(90U);           /* 停稳后请求扫码 */
 
+    vision_qr_new = vision_scan_new = vision_reset_new = 0U;
+    qr_search_start = HAL_GetTick();
     app_dbg_qr_waiting = 1U;        /* 允许NavTask在扫码期间执行微移 */
     BSP_VISION_RequestQR();         /* 原工程 identify_QR_code() */
     {
-        uint32_t t_scan = osKernelGetTickCount();
-        uint32_t last_request = t_scan;
-        while (app_dbg_qr_cnt == cnt_before &&
-               osKernelGetTickCount() - t_scan < 11500U)
+        uint32_t last_request = osKernelGetTickCount();
+        while (app_dbg_qr_cnt == cnt_before)
         {
             base_pose_delay(5U);
             uint32_t now = osKernelGetTickCount();
@@ -939,12 +937,8 @@ static uint8_t app_scan_task_code(void)
     Motor_Stop();
     BSP_VISION_Idle();
 
-    if (app_dbg_qr_cnt == cnt_before)
-    {
-        app_dbg_map_fail++;         /* Invalid scan: stop before entering the pickup area. */
-    }
-    /* 任务码已由 NavTask 锁存到 qr_show 并显示 */
-    return app_dbg_qr_cnt != cnt_before;
+    /* NavTask only increments the counter for a validated task code. */
+    return 1U;
 }
 
 #define STAGE4_TOL_PX       2.0f  /* Mode 3 uses half-resolution pixel offsets. */
@@ -1347,11 +1341,11 @@ static void stage4_recheck(uint8_t code)
 }
 
 #if APP_TRANSFER_CLAW_ENABLE && !APP_GRAB_DRY_RUN
-static uint8_t stage4_claw_send(uint16_t position)
+static uint8_t stage4_claw_move(uint16_t position)
 {
-    /* USART6 只发。底层已重试本机发送失败，留出动作时间后继续轮询定位。 */
-    if (!bus_servo_move(CLAW_BUS_ID, position, CLAW_S4_R2_MOVE_MS) &&
-        !bus_servo_move(CLAW_BUS_ID, position, CLAW_S4_R2_MOVE_MS))
+    /* 仅在本机 TX 失败时重试。RX 暂缺时保持当前姿态，持续查位置。 */
+    if (!claw_move_confirmed(position, CLAW_S4_R2_MOVE_MS) &&
+        !claw_move_confirmed(position, CLAW_S4_R2_MOVE_MS))
     {
         app_dbg_stage4_fault = 11U;
         app_dbg_map_stage = 105U;
@@ -1361,12 +1355,6 @@ static uint8_t stage4_claw_send(uint16_t position)
     return 1U;
 }
 
-static uint8_t stage4_claw_move(uint16_t position)
-{
-    if (!stage4_claw_send(position)) return 0U;
-    base_pose_delay(CLAW_S4_R2_MOVE_MS);
-    return 1U;
-}
 #endif
 
 static uint8_t stage4_stow(uint8_t startup)
@@ -1465,13 +1453,10 @@ static uint8_t app_run_ring_station(float heading_deg, uint8_t phase)
             }
         }
     }
-    /* The lift is up. In a full run travel_pose(0) has also returned
-       both planar axes. Overlap the camera claw move with tray selection
-       and the extension check, never with a PnP capture. */
+    /* 大张确认到位后再选盘和准备相机。 */
 #if APP_TRANSFER_CLAW_ENABLE && !APP_GRAB_DRY_RUN
     const uint16_t saved_claw_pos = claw_bus_last_target();
-    if (!stage4_claw_send(CLAW_S4_R2_POS)) return 0U;
-    const uint32_t claw_started = HAL_GetTick();
+    if (!stage4_claw_move(CLAW_S4_R2_POS)) return 0U;
 #endif
     if (!ROUTE_CAL_ONLY && !APP_StationaryTransfer_PrepareTray(rings[0])) {
         app_dbg_map_stage=107U; app_grab_vision_owned=0U; return 0U;
@@ -1491,15 +1476,21 @@ static uint8_t app_run_ring_station(float heading_deg, uint8_t phase)
 
     app_dbg_stage4_step = 4U;
     app_dbg_stage4_fault = 0U;
-#if APP_TRANSFER_CLAW_ENABLE && !APP_GRAB_DRY_RUN
-    const uint32_t elapsed = HAL_GetTick() - claw_started;
-    if (elapsed < CLAW_S4_R2_MOVE_MS) base_pose_delay(CLAW_S4_R2_MOVE_MS - elapsed);
-#endif
     /* No first layer was placed during a route-only run. */
     uint8_t aligned = S4_Calibrate(heading_deg, !ROUTE_CAL_ONLY && phase == 8U);
-    for (uint8_t retry=0U; (!aligned || !s4_dbg.ready) && retry<2U; ++retry)
+    uint8_t retry=0U;
+    while (!aligned || !s4_dbg.ready)
     {
         const uint8_t why = s4_dbg.fault ? s4_dbg.fault : 22U;
+        if (why == 21U) {
+            /* No fresh camera fix. Stay parked and request a new token.
+               Do not cycle the claw or spend a mechanical retry. */
+            app_dbg_stage4_fault=why;
+            base_pose_delay(50U);
+            aligned=S4_Reacquire(why);
+            continue;
+        }
+        if (retry++ >= 2U) break;
         stage4_recheck(why);
 #if APP_TRANSFER_CLAW_ENABLE && !APP_GRAB_DRY_RUN
         /* 两站重拍前都重发校准位置，保留进入时的张爪位置。 */
@@ -1705,8 +1696,7 @@ void APP_MapTask(void *argument)
 {
     (void)argument;
 #if V7_LIVE_RADAR
-    /* USB 线程在等启动信号，首次规划前保持 OTG_FS 中断关闭。 */
-    v7_usb_park();
+    if (!app_sim_nav && !APP_STATION_TEST) v7_usb_start();
 #endif
 
     /* 1) 等定位就绪（航向基准 + OPS 编码器）。原工程在进入 chusai_run 前
@@ -1725,10 +1715,14 @@ void APP_MapTask(void *argument)
 #if TOWER_GATE_ENABLE
     /* TowerTask completes startup preparation before MapTask starts the delay. */
     app_dbg_map_stage = 2U;
-    uint32_t gate_at=HAL_GetTick();
+    uint32_t gate_at=HAL_GetTick(), gate_elapsed=0U;
     while (app_dbg_tower_home != 1U)
     {
-        if (boot_failed || HAL_GetTick()-gate_at>10500U) {boot_abort(7);osThreadExit();return;}
+        /* 夹爪独立等待 RX，不能被塔吊回零的时限误判为回零失败。 */
+        const uint32_t now=HAL_GetTick();
+        if (!claw_dbg_open_wait) gate_elapsed+=now-gate_at;
+        gate_at=now;
+        if (boot_failed || gate_elapsed>10500U) {boot_abort(7);osThreadExit();return;}
         if (app_dbg_tower_home == 2U)
         {
             app_dbg_map_stage = 75U;
@@ -1738,17 +1732,36 @@ void APP_MapTask(void *argument)
     }
 #endif
 
-    /* 3) 留出放车/松手时间 */
+    /* 双雷达在两轴回零指令应答后的原有等待窗口内扫转。
+       静止采样、回零收发和夹爪应答均已结束，USB 无需应答放行。 */
     app_dbg_map_stage = 3U;
+#if APP_BOOT_SCAN
+    const uint32_t home_at=HAL_GetTick();
+    if (app_sim_nav) osDelay(NAV_START_DELAY_MS);
+#else
     osDelay(NAV_START_DELAY_MS);
+#endif
     if (boot_failed) {Motor_Stop();osThreadExit();return;}
 
-    /* 4) 接管定位轮询，开始跑图 */
-    app_dbg_map_stage = 4U;
+    /* 接管定位轮询后，MapTask 独占陀螺仪，USB 只读 OPS 快照。 */
     app_dbg_map_running = 1U;
     for (unsigned k=0;pose_poll_busy && k<150;k++) osDelay(1U);
     if (pose_poll_busy) { Motor_Stop();app_dbg_map_stage=75;++app_dbg_map_fail;
         app_dbg_map_running=0;osThreadExit();return; }
+#if APP_BOOT_SCAN
+    if (!app_sim_nav) {
+        v61_transit=1U;
+        (void)v7_usb_begin_plan();  /* 开始记录旋转中的点云，不等帧。 */
+        uint8_t aligned=base_scan_turn(START_HEAD_DEG);
+        v61_transit=0U;
+        if (!aligned) {
+            boot_abort(20U);app_dbg_map_running=0U;osThreadExit();return;
+        }
+        const uint32_t elapsed=HAL_GetTick()-home_at;
+        if (elapsed<NAV_START_DELAY_MS) base_pose_delay(NAV_START_DELAY_MS-elapsed);
+    }
+#endif
+    app_dbg_map_stage = 4U;
 #if APP_STATION_TEST
     const uint8_t phase = APP_STAGE2_TEST ? 2U : APP_STAGE3_TEST ? 3U :
                           APP_STAGE4_TEST ? 4U : 5U;
@@ -1792,7 +1805,7 @@ void APP_MapTask(void *argument)
         base_pose_delay(60U);
         v701_start_pose=(v6_arrival_t){get_x(),get_y(),ops_jiao*57.2957795f,HAL_GetTick()};
         ops_pos_reset(START_X_MM,START_Y_MM);
-        /* 首次回旋也在 USB 启动前完成，规划时不再占用塔吊串口。 */
+        /* 首次回旋完成后才放行起步。 */
         if (!app_sim_nav) {
             Motor_Stop();
             balanced=tower_travel_pose(1U);
@@ -1800,12 +1813,25 @@ void APP_MapTask(void *argument)
         }
         if (!app_dbg_map_fail) start_transfer(2U,0);
     }
-    /* Keep one verified tray pose across all motion until a job. */
+    /* Hold the verified departure pose until the next job. */
     replan_aligned=0;
     unsigned recoveries=0,active_phase=0;
     for (unsigned i = 0; !app_dbg_map_fail && i < ROUTE_LEN; )
     {
         const wp_t *w = &route[i];
+        /* 当前直线由速度环急停。仅后续路线受阻时，在原路点交接
+           采用后台新路线。已驶过及旁路的障碍只入图，不重做搜索。 */
+        const uint32_t saved_before=v7_saved_zones;
+        if (!app_sim_nav && v7_lidar_sync()) {
+            uint32_t added=v7_saved_zones & ~saved_before;
+            if (added & v7_remaining_zones(w,get_x(),get_y())) {
+                const unsigned phase=w->phase;
+                v7_len=i;
+                plan_from_ops(phase,i!=0U);
+                continue; /* route[i] may now be a different direction or action */
+            }
+            v7_fixture();
+        }
         if (active_phase!=w->phase) {active_phase=w->phase;recoveries=0;update_retries=0;}
         uint8_t ok;
 
@@ -1827,7 +1853,10 @@ void APP_MapTask(void *argument)
             app_dbg_sim_steps++;
             ok = 1U;
         }
-        else ok=route_motion(w,leg_epoch);
+        else {
+            v7_preview_handoff(w);
+            ok=route_motion(w,leg_epoch);
+        }
 
         if (v7_changed()) {ok=0;v613_nav_reason=ops_discontinuities()!=leg_epoch?NAV_GAP:NAV_INVALID;}
         if (!ok)
@@ -1887,13 +1916,10 @@ void APP_MapTask(void *argument)
             plan_from_ops(w->phase,1);
             continue;
         }
-        /* 到站立即关闭采集，再开始展开、扫码、校准、夹放和回盘确认。
-           所有工作失败分支均保持 USB 暂停。 */
+        /* 工位只切换运动控制权。USB 持续采集并预规划，工序期间不改执行路线。 */
         if (w->dwell) {
-#if V7_LIVE_RADAR
-            v7_usb_park();
-#endif
             v61_transit=0U;
+            v7_preview_target(w->phase+1U);
         }
         if (V6_ROUTE_ONLY || !w->dwell) {
             if (V6_ROUTE_ONLY && w->dwell) {
@@ -1924,8 +1950,7 @@ void APP_MapTask(void *argument)
             continue;
         }
 
-        /* 有物料的三至八阶段都已停在料盘上方，只读位置，避免重复回旋。
-           只校准模式仍需从相机位切换至行驶姿态。 */
+        /* 三至八阶段统一确认盘上行驶姿态，下一站校准前再收臂。 */
         if (!app_sim_nav) {
             if (ROUTE_CAL_ONLY && v7_station_type(w->phase)==3U &&
                 !tower_qianhou_move_timed(TL_QIANHOU_STOW_DEG)) {
@@ -1955,9 +1980,7 @@ void APP_MapTask(void *argument)
         v7_reset_recovery();start_transfer(w->phase+1U,0);
     }
 
-#if V7_LIVE_RADAR
-    v7_usb_park();
-#endif
+    v7_preview_target(0U);
     if (!app_dbg_map_fail) {
         const wp_t *end=&route[ROUTE_LEN-1];
         base_pose_delay(200U);
@@ -1973,6 +1996,9 @@ void APP_MapTask(void *argument)
 #endif
 }
 
+/* Standalone commissioning targets keep their own calibration UI. */
+#define APP_MATCH_DISPLAY (!APP_STATION_TEST && !APP_HE_CAL_MODE && !APP_TOWER_MANUAL_MEASURE && !V7_OPS_CALIBRATION)
+#if !APP_MATCH_DISPLAY
 #if !APP_TOWER_MANUAL_MEASURE
 static void format_home_ack(char out[3], int16_t ack)
 {
@@ -1998,28 +2024,37 @@ static void format_ops_line(char *line,size_t cap)
     snprintf(line,cap,"page0.t1.txt=\"X%ld Y%ld\"",lroundf(x),lroundf(y));
 }
 #endif
+#endif
 
 void APP_NavTask(void *argument)
 {
+#if APP_MATCH_DISPLAY
+    uint8_t qr_show[12];
+#else
     char buf0[48];
     char buf1[48];
     char qr_show[32];   /* 任务码显示缓冲 */
+#endif
     uint8_t qr_valid = 0U;
     float scan_vx = 0.0f, scan_vy = 0.0f;   /* 低速扫描速度 mm/s（纯平移，无自转） */
     uint16_t scan_left_ms = 0U;             /* 剩余移动时间 ms */
     uint8_t  scan_was_moving = 0U;          /* 本次扫码过程中是否移动过 */
     uint32_t tick_ms = 200U;                /* 扫码 10ms，标定 20ms，行驶 80ms，其他 200ms */
+#if !APP_MATCH_DISPLAY
     char last_buf0[48] = "";                /* 上次发给屏的内容，相同就不重发 */
     char last_buf1[48] = "";
+#endif
     (void)argument;
 
     /* 淘晶驰屏上电初始化比 MCU 慢，太早发的指令会被直接丢掉。 */
     osDelay(300);
 
+#if !APP_MATCH_DISPLAY
     /* 屏幕工程里 t0/t1 的「文本最大长度」(txt_maxl) 被设成了很小的值，
        字符串会被截断，这里开机把两个控件的上限放到 40 字符。 */
     (void)BSP_SCREEN_SendCmd("page0.t0.txt_maxl=40");
     (void)BSP_SCREEN_SendCmd("page0.t1.txt_maxl=40");
+#endif
 
     for (;;)
     {
@@ -2048,11 +2083,15 @@ void APP_NavTask(void *argument)
         {
             vision_qr_new = 0;
             /* 锁存任务码到显示缓冲：4组三位数 452+321+254+312 */
+#if APP_MATCH_DISPLAY
+            for(unsigned j=0;j<12;j++) qr_show[j]=vision_qr[j];
+#else
             snprintf(qr_show, sizeof(qr_show), "%d%d%d+%d%d%d+%d%d%d+%d%d%d",
                      vision_qr[0],  vision_qr[1],  vision_qr[2],
                      vision_qr[3],  vision_qr[4],  vision_qr[5],
                      vision_qr[6],  vision_qr[7],  vision_qr[8],
                      vision_qr[9],  vision_qr[10], vision_qr[11]);
+#endif
             qr_valid = 1U;
 
             /* 只取消扫码速度的续发。跑图由下一段接管，单测由 MapTask 收尾。 */
@@ -2065,7 +2104,16 @@ void APP_NavTask(void *argument)
         }
 
         /* ---- 复位指令（MaixCAM 主动要求回起点）---- */
-        if (!app_dbg_qr_waiting) vision_reset_new = 0U;
+        const uint8_t qr_motion = app_dbg_qr_waiting && vis_dbg_camera_ready &&
+                                  HAL_GetTick()-qr_search_start < 11500U;
+        if (!qr_motion) {
+            vision_reset_new = vision_scan_new = 0U;
+            if (scan_left_ms) {
+                scan_left_ms=0U;
+                Motor_Stop();
+                if (app_dbg_map_running == 2U) app_dbg_map_running=1U;
+            }
+        }
         if (vision_reset_new && !app_grab_vision_owned)
         {
             int8_t rdx, rdy;
@@ -2147,6 +2195,17 @@ void APP_NavTask(void *argument)
             }
         }
 
+#if APP_MATCH_DISPLAY
+        /* Keep the task code and counts visible, including during a fault.
+           This is the only USART2 owner. QR motion never waits for drawing. */
+        int draw=0;
+        if(!app_dbg_qr_waiting){
+            draw=BSP_SCREEN_ShowTask(qr_valid?qr_show:NULL,
+                                    app_dbg_raw_count+v6_retrieved,v6_placed);
+            if(draw>0) app_dbg_tx_cnt++;
+            if(draw<0) app_dbg_tx_fail++;
+        }
+#else
         /* 屏幕显示：
              · 手动测量：显示塔吊三轴编码器角度（D=底座, S=升降, Q=前后）
              · 标定模式：显示 HECAL + 最近一次下发的三轴目标角度
@@ -2316,7 +2375,9 @@ void APP_NavTask(void *argument)
                      (unsigned)app_dbg_map_phase, S4_ACTIVE_RECOVERY && step == 4U ?
                      "POSE+R2" : prep_status[step <= 4U ? step : 0U]);
 #if S4_ACTIVE_RECOVERY
-            if (fault == 11U)
+            if (step == 4U && fault == 21U)
+                snprintf(buf1, sizeof(buf1), "page0.t1.txt=\"WAIT CAM\"");
+            else if (fault == 11U)
                 snprintf(buf1, sizeof(buf1), "page0.t1.txt=\"%s %u\"", fault ? "ERR" : "STEP",
                          (unsigned)(fault ? fault : step));
             else if (fault)
@@ -2434,10 +2495,14 @@ void APP_NavTask(void *argument)
             }
         }
 
+#endif
         /* 标定模式要快速响应"到位回报"，正常模式保持原来的 200ms 节奏 */
         /* Only the screen task waits for USART2. Keep QR and calibration timing. */
         tick_ms = app_dbg_qr_waiting ? 10U : BSP_HECAL_IsActive() ? 20U :
                   (app_dbg_map_running && app_dbg_map_stage==4U) ? 80U : 200U;
+#if APP_MATCH_DISPLAY
+        if(draw>0 && !app_dbg_qr_waiting) tick_ms=1U;
+#endif
         osDelay(tick_ms);
     }
 }

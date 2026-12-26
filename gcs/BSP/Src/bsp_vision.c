@@ -414,6 +414,11 @@ void BSP_VISION_Poll(void)
         return;
     }
 
+    /* A queued command/image cannot outlive the camera heartbeat. */
+    if ((frame[1] == VIS_QR || frame[1] == VIS_QR_ALT || frame[1] == VIS_SCAN ||
+         frame[1] == VIS_RESET || frame[1] == VIS_STAGE3 || frame[1] == VIS_STAGE3_OBJECTS) &&
+        (!vision_ready_at(HAL_GetTick()) || HAL_GetTick()-rx_ms > 250U)) return;
+
     if (frame[1] == VIS_QR || frame[1] == VIS_QR_ALT)
     {
         /* 只锁存当前扫码窗口的首个有效码。之后的重发不覆盖下一段任务。 */
@@ -573,7 +578,7 @@ void BSP_VISION_Poll(void)
     }
     else if (frame[1] == VIS_SCAN)
     {
-        if (n == VIS_SCAN_LEN)
+        if (n == VIS_SCAN_LEN && vision_command_mode == 0x01U)
         {
             vision_scan_vx = (int8_t)frame[2];
             vision_scan_vy = (int8_t)frame[3];
@@ -583,7 +588,7 @@ void BSP_VISION_Poll(void)
     }
     else if (frame[1] == VIS_RESET)
     {
-        if (n == VIS_SCAN_LEN)
+        if (n == VIS_SCAN_LEN && vision_command_mode == 0x01U)
         {
             vision_reset_dx = (int8_t)frame[2];
             vision_reset_dy = (int8_t)frame[3];

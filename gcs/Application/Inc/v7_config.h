@@ -18,6 +18,10 @@
 #define V7_LOCAL_RAMP     320.f
 #define V7_TURN_RAD_S    3.0f
 #define V7_SLOW_RAD_S    1.25f
+/* 仅双雷达正式开局。相对原车头 -90° 摆放，逆时针转回相对 0°。
+   OPS 航向 0° → 90°，原地扫描限速 30°/s，后续跑图不使用此限速。 */
+#define V7_BOOT_OFFSET_DEG  (-90.f)
+#define V7_BOOT_SCAN_RAD_S  0.523598776f
 #define V7_SETTLE_MS     40U
 #define V7_WORK_SETTLE_MS 70U
 
@@ -30,7 +34,9 @@
 #define V7_YAW_MAX        .45f
 
 
-/* 只改这里两个编号。-1 表示不放。按 RadarViewer 蛇形编号，不能填写 25。
+/* 跑图障碍来源。0 双雷达实时识别，1 只用下方数组，不启动 USB 雷达。
+   手动数组按 RadarViewer 蛇形编号填写。单个 {7}，多个 {7, 13, 19}，
+   无障碍 {-1}。自动计算长度，重复格只记录一次。有效格号为 0 到 24。
    地图上方 +Y，向右 +X
    24   15   14原料   05   04起点
    23   16禁 13       06禁 03
@@ -38,8 +44,15 @@
    21   18禁 11       08禁 01
    20   19   10加工   09   00
    默认按通行中心模拟柱心。整个分区封锁，同时检查相邻路径净空。 */
-#define V7_OBSTACLE_ZONE_A (-1)
-#define V7_OBSTACLE_ZONE_B (-1)
+#ifndef V7_MANUAL_OBSTACLES
+#define V7_MANUAL_OBSTACLES 0
+#endif
+#ifndef V7_MANUAL_ZONES
+#define V7_MANUAL_ZONES {7, 13}
+#endif
+#if V7_MANUAL_OBSTACLES != 0 && V7_MANUAL_OBSTACLES != 1
+#error Invalid V7_MANUAL_OBSTACLES
+#endif
 
 /* 1 按 OPS 定位点规划，不扩张车身。0 保留原扫掠对照。仅出入库可斜移。 */
 #ifndef V7_CENTER_ONLY
@@ -52,7 +65,7 @@
 #define V7_SCAN_X    960.f
 #define V7_SCAN_Y    (-30.f)
 #define V7_SCAN_H      1
-#define V7_RAW_X     0.f
+#define V7_RAW_X     60.f
 #define V7_RAW_Y     900.f
 #define V7_RAW_H       2
 #define V7_PROC_X     10.f
@@ -86,9 +99,9 @@ typedef struct { uint16_t rpm; uint8_t acceleration; } v7_axis_profile_t;
 typedef struct { v7_axis_profile_t rotate, push, lift; } v7_tower_profile_t;
 
 /* A 组。原料区夹后抬升、回盘、空爪返回，以及粗加工和暂存区搬运。 */
-#define V7_TRANSFER_ROTATE  { .rpm = 108U, .acceleration = 100U }  /* 1 号旋转 */
-#define V7_TRANSFER_PUSH    { .rpm = 108U, .acceleration = 100U }  /* 3 号平推 */
-#define V7_TRANSFER_LIFT    { .rpm = 108U, .acceleration = 100U }  /* 2 号升降 */
+#define V7_TRANSFER_ROTATE  { .rpm = 175U, .acceleration = 150U }  /* 1 号旋转 */
+#define V7_TRANSFER_PUSH    { .rpm = 175U, .acceleration = 150U }  /* 3 号平推 */
+#define V7_TRANSFER_LIFT    { .rpm = 375U, .acceleration = 200U }  /* 2 号升降 */
 /* 原料区夹住后底盘回位，按轮速 rpm、rpm/s 调节。 */
 #define V7_TRANSFER_BACK_RPM    120.0f
 #define V7_TRANSFER_BACK_RPM_S  360.0f
@@ -101,12 +114,12 @@ typedef struct { v7_axis_profile_t rotate, push, lift; } v7_tower_profile_t;
 #define V7_PUSH_FRONT_WINDOW_DEG (V7_PUSH_FRONT_TOL_DEG + 180.0f / 65536.0f)
 
 /* B 组。三、六阶段视觉跟踪和下爪。现有跟踪过程不转动塔吊底座。 */
-#define V7_PICK_ROTATE      { .rpm = 150U, .acceleration = 200U }  /* 1 号旋转，预留 */
-#define V7_PICK_PUSH        { .rpm = 150U, .acceleration = 200U }  /* 3 号平推 */
-#define V7_PICK_LIFT        { .rpm = 150U, .acceleration = 200U }  /* 2 号升降 */
+#define V7_PICK_ROTATE      { .rpm = 175U, .acceleration = 150U }  /* 1 号旋转，预留 */
+#define V7_PICK_PUSH        { .rpm = 175U, .acceleration = 150U }  /* 3 号平推 */
+#define V7_PICK_LIFT        { .rpm = 375U, .acceleration = 200U }  /* 2 号升降 */
 /* 视觉跟踪时的底盘限速和两个方向共用的软件加减速度。 */
-#define V7_PICK_FORWARD_MM_S     46.0f
-#define V7_PICK_LATERAL_MM_S    165.0f
+#define V7_PICK_FORWARD_MM_S     50.0f
+#define V7_PICK_LATERAL_MM_S    180.0f
 #define V7_PICK_ACCEL_MM_S2     600.0f
 #define V7_PICK_SEARCH_MM_S     100.0f  /* 丢目标时回搜索起点 */
 
@@ -114,17 +127,14 @@ typedef struct { v7_axis_profile_t rotate, push, lift; } v7_tower_profile_t;
 #define V7_TRANSFER_TOWER { .rotate = V7_TRANSFER_ROTATE, .push = V7_TRANSFER_PUSH, .lift = V7_TRANSFER_LIFT }
 #define V7_PICK_TOWER     { .rotate = V7_PICK_ROTATE, .push = V7_PICK_PUSH, .lift = V7_PICK_LIFT }
 
-/* 仅在每次离站规划前等新点云。首次包含 USB 枚举。单位 ms。 */
-#define V7_USB_FIRST_PLAN_MS 1800U
-#define V7_USB_NEXT_PLAN_MS   900U
+/* 雷达模式下 USB 全程运行。仅离站时缺少新鲜点云才等待，单位 ms。 */
+#define V7_USB_FIRST_PLAN_MS 1000U
+#define V7_USB_NEXT_PLAN_MS  1000U
 
 #ifndef V7_USB_RADAR_BENCH
 #define V7_USB_RADAR_BENCH 0
 #endif
 #ifndef V7_RADAR_BENCH
 #define V7_RADAR_BENCH 0
-#endif
-#if V7_OBSTACLE_ZONE_A < -1 || V7_OBSTACLE_ZONE_A > 24 || V7_OBSTACLE_ZONE_B < -1 || V7_OBSTACLE_ZONE_B > 24
-#error Invalid V7 obstacle zone
 #endif
 #endif

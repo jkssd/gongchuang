@@ -2,10 +2,6 @@
 #include "usart.h"
 #include "stm32f4xx_hal.h"
 #include "cmsis_os2.h"
-#if !CLAW_TX_ONLY
-#include "FreeRTOS.h"
-#include "task.h"
-#endif
 
 /* 幻尔串行总线舵机指令号 */
 #define BUS_CMD_MOVE_TIME_WRITE    1    /* 立即在指定时间内转到目标位置 */
@@ -33,16 +29,16 @@ static void bus_servo_delay(uint32_t ms)
     else HAL_Delay(ms);
 }
 
-/* A complete DMA packet is clocked out by USART6 even when FreeRTOS switches
-   tasks. Wait only for local DMA+UART TX completion, never for servo RX. */
-static HAL_StatusTypeDef bus_servo_dma_packet(uint8_t *frame, uint16_t size)
+/* One owner for the entire query, including the reply. Yield during
+   the inter-packet gap and leave the other RTOS tasks runnable. */
+static uint8_t bus_servo_begin(void)
 {
     uint32_t primask = __get_PRIMASK();
     __disable_irq();
     if (claw_tx_active)
     {
         __set_PRIMASK(primask);
-        return HAL_BUSY;
+        return 0U;
     }
     claw_tx_active = 1U;
     __set_PRIMASK(primask);
@@ -50,6 +46,18 @@ static HAL_StatusTypeDef bus_servo_dma_packet(uint8_t *frame, uint16_t size)
     while ((int32_t)(HAL_GetTick() - claw_next_tx_ms) < 0)
         bus_servo_delay(1U);
 
+    return 1U;
+}
+
+static void bus_servo_end(void)
+{
+    claw_next_tx_ms = HAL_GetTick() + CLAW_BUS_GAP_MS;
+    claw_tx_active = 0U;
+}
+
+static HAL_StatusTypeDef bus_servo_dma_packet(uint8_t *frame, uint16_t size)
+{
+    if (!bus_servo_begin()) return HAL_BUSY;
     HAL_StatusTypeDef status = HAL_UART_Transmit_DMA(&huart6, frame, size);
     if (status == HAL_OK)
     {
@@ -65,8 +73,7 @@ static HAL_StatusTypeDef bus_servo_dma_packet(uint8_t *frame, uint16_t size)
         else if (huart6.ErrorCode != HAL_UART_ERROR_NONE)
             status = HAL_ERROR;
     }
-    claw_next_tx_ms = HAL_GetTick() + CLAW_BUS_GAP_MS;
-    claw_tx_active = 0U;
+    bus_servo_end();
     return status;
 }
 
@@ -100,7 +107,7 @@ static uint8_t bus_servo_transmit(uint8_t *frame, uint16_t size)
 //  @param             n 数据字节数
 //  @Sample usage:     bus_checksum(p, n);
 //------------------------------------------------------------------------------------------------------------------
-static uint8_t bus_checksum(uint8_t *p, uint8_t n)
+static uint8_t bus_checksum(const uint8_t *p, uint8_t n)
 {
     uint16_t sum = 0;
     while (n--) sum += *p++;
@@ -189,64 +196,52 @@ uint8_t bus_servo_load(uint8_t id, uint8_t on)
 //  @param             id 设备地址
 //  @Sample usage:     bus_servo_read_pos(id);
 //------------------------------------------------------------------------------------------------------------------
+#if !CLAW_USART6_TX_ONLY
+volatile uint32_t claw_bus_dbg_rx_ok, claw_bus_dbg_rx_miss;
+
+/* USART6 position reply: 55 55 ID 05 1C lo hi checksum.
+   05 counts length, command, two data bytes and checksum. Ignore TX echo. */
+static int16_t claw_decode_pos(const uint8_t *rx, unsigned n, uint8_t id)
+{
+    for (unsigned j=0; j+8U<=n; ++j) {
+        const uint8_t *p=rx+j;
+        if (p[0]!=0x55 || p[1]!=0x55 || p[2]!=id || p[3]!=5U ||
+            p[4]!=BUS_CMD_POS_READ || p[7]!=bus_checksum(p+2,5)) continue;
+        unsigned value=p[5] | ((unsigned)p[6]<<8);
+        if (value<=1000U) return (int16_t)value;
+    }
+    return BUS_POS_INVALID;
+}
+
 int16_t bus_servo_read_pos(uint8_t id)
 {
-#if CLAW_TX_ONLY
-    (void)id;
-    return BUS_POS_INVALID;
-#else
-    uint8_t tx[6];
-    uint8_t rx[8];
-
-    /* 发：55 55 ID 03 1C 校验 */
-    tx[0] = 0x55;
-    tx[1] = 0x55;
-    tx[2] = id;
-    tx[3] = 3;                             /* 长度：长度+指令+校验=3，无参数 */
-    tx[4] = BUS_CMD_POS_READ;
-    tx[5] = bus_checksum(&tx[2], 3);
-
-    const uint8_t scheduler_running = osKernelGetState() == osKernelRunning;
-    if (scheduler_running) vTaskSuspendAll();
-    HAL_UART_AbortReceive(&huart6);
+    uint8_t tx[6]={0x55,0x55,id,3U,BUS_CMD_POS_READ,0U};
+    static uint8_t rx[32];
+    int16_t position=BUS_POS_INVALID;
+    if (!bus_servo_begin()) return BUS_POS_INVALID;
+    tx[5]=bus_checksum(tx+2,3);
+    /* Arm PC7 before sending. DMA2 stream 1 can capture even the first
+       reply byte while the pose task preempts us. No scheduler suspension. */
+    (void)HAL_UART_AbortReceive(&huart6);
     __HAL_UART_CLEAR_OREFLAG(&huart6);
-
-    /* An adapter can echo the request before the servo's reply. Find
-       the complete reply. Keep this short UART transaction in one task
-       so a pose task preemption cannot overrun the receive register. */
-    uint32_t started = HAL_GetTick();
-    uint8_t count = 0U;
-    int16_t position = BUS_POS_INVALID;
-    const HAL_StatusTypeDef sent = HAL_UART_Transmit(&huart6, tx, sizeof(tx), 3U);
-    while (sent == HAL_OK && HAL_GetTick() - started < 12U)
-    {
-        const uint32_t status = huart6.Instance->SR;
-        if ((status & (USART_SR_RXNE | USART_SR_ORE | USART_SR_FE | USART_SR_NE)) == 0U)
-            continue;
-        const uint8_t byte = (uint8_t)huart6.Instance->DR;
-        if (status & (USART_SR_ORE | USART_SR_FE | USART_SR_NE))
-        {
-            count = 0U;
-            continue;
+    if (HAL_UART_Receive_DMA(&huart6,rx,sizeof rx)==HAL_OK) {
+        if (HAL_UART_Transmit(&huart6,tx,sizeof tx,5U)==HAL_OK) {
+            uint32_t start=HAL_GetTick();
+            do {
+                unsigned n=sizeof rx-__HAL_DMA_GET_COUNTER(huart6.hdmarx);
+                __DMB();
+                if (huart6.ErrorCode!=HAL_UART_ERROR_NONE || n>sizeof rx) break;
+                position=claw_decode_pos(rx,n,id);
+                if (position!=BUS_POS_INVALID || n==sizeof rx) break;
+                bus_servo_delay(1U);
+            } while (HAL_GetTick()-start < 20U);
         }
-        if (count == sizeof(rx))
-        {
-            for (uint8_t i = 1U; i < sizeof(rx); ++i) rx[i - 1U] = rx[i];
-            --count;
-        }
-        rx[count++] = byte;
-        if (count == sizeof(rx) && rx[0] == 0x55 && rx[1] == 0x55 &&
-            rx[2] == id && rx[3] == 5U && rx[4] == BUS_CMD_POS_READ &&
-            rx[7] == bus_checksum(&rx[2], 5))
-        {
-            const uint16_t value = rx[5] | ((uint16_t)rx[6] << 8);
-            if (value <= 1000U) position = (int16_t)value;
-            break;
-        }
+        (void)HAL_UART_AbortReceive(&huart6);
     }
-    if (scheduler_running) (void)xTaskResumeAll();
+    if (position==BUS_POS_INVALID) ++claw_bus_dbg_rx_miss;
+    else ++claw_bus_dbg_rx_ok;
+    bus_servo_end();
     return position;
-#endif
 }
 
 //-------------------------------------------------------------------------------------------------------------------
@@ -264,6 +259,7 @@ float bus_servo_read_angle(uint8_t id)
     }
     return p * 0.24f;
 }
+#endif
 
 //-------------------------------------------------------------------------------------------------------------------
 //  @brief              初始化爪子总线舵机并使能力矩

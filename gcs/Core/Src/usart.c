@@ -20,9 +20,14 @@
 /* Includes ------------------------------------------------------------------*/
 #include "usart.h"
 #include "cmsis_os2.h"
+
 #include "bus_servo.h"
 
-#define CLAW_UART_GPIO_PINS (CLAW_TX_ONLY ? GPIO_PIN_6 : (GPIO_PIN_6 | GPIO_PIN_7))
+#if CLAW_USART6_TX_ONLY
+#define CLAW_UART_GPIO_PINS GPIO_PIN_6
+#else
+#define CLAW_UART_GPIO_PINS (GPIO_PIN_6 | GPIO_PIN_7)
+#endif
 
 static osMutexId_t motor_uart3_lock, motor_uart5_lock;
 
@@ -67,6 +72,7 @@ DMA_HandleTypeDef hdma_uart5_rx;
 DMA_HandleTypeDef hdma_uart5_tx;
 DMA_HandleTypeDef hdma_usart3_rx;
 DMA_HandleTypeDef hdma_usart3_tx;
+DMA_HandleTypeDef hdma_usart6_rx;
 DMA_HandleTypeDef hdma_usart6_tx;
 
 /* UART4 init function */
@@ -200,7 +206,11 @@ void MX_USART6_UART_Init(void)
   huart6.Init.WordLength = UART_WORDLENGTH_8B;
   huart6.Init.StopBits = UART_STOPBITS_1;
   huart6.Init.Parity = UART_PARITY_NONE;
-  huart6.Init.Mode = CLAW_TX_ONLY ? UART_MODE_TX : UART_MODE_TX_RX;
+#if CLAW_USART6_TX_ONLY
+  huart6.Init.Mode = UART_MODE_TX;
+#else
+  huart6.Init.Mode = UART_MODE_TX_RX;
+#endif
   huart6.Init.HwFlowCtl = UART_HWCONTROL_NONE;
   huart6.Init.OverSampling = UART_OVERSAMPLING_16;
   if (HAL_UART_Init(&huart6) != HAL_OK)
@@ -425,7 +435,7 @@ void HAL_UART_MspInit(UART_HandleTypeDef* uartHandle)
     __HAL_RCC_GPIOC_CLK_ENABLE();
     /**USART6 GPIO Configuration
     PC6     ------> USART6_TX
-    PC7     ------> USART6_RX (仅在启用接收时配置)
+    PC7     ------> USART6_RX
     */
     GPIO_InitStruct.Pin = CLAW_UART_GPIO_PINS;
     GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
@@ -433,6 +443,21 @@ void HAL_UART_MspInit(UART_HandleTypeDef* uartHandle)
     GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
     GPIO_InitStruct.Alternate = GPIO_AF8_USART6;
     HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+
+#if !CLAW_USART6_TX_ONLY
+    hdma_usart6_rx.Instance = DMA2_Stream1;
+    hdma_usart6_rx.Init.Channel = DMA_CHANNEL_5;
+    hdma_usart6_rx.Init.Direction = DMA_PERIPH_TO_MEMORY;
+    hdma_usart6_rx.Init.PeriphInc = DMA_PINC_DISABLE;
+    hdma_usart6_rx.Init.MemInc = DMA_MINC_ENABLE;
+    hdma_usart6_rx.Init.PeriphDataAlignment = DMA_PDATAALIGN_BYTE;
+    hdma_usart6_rx.Init.MemDataAlignment = DMA_MDATAALIGN_BYTE;
+    hdma_usart6_rx.Init.Mode = DMA_NORMAL;
+    hdma_usart6_rx.Init.Priority = DMA_PRIORITY_LOW;
+    hdma_usart6_rx.Init.FIFOMode = DMA_FIFOMODE_DISABLE;
+    if (HAL_DMA_Init(&hdma_usart6_rx) != HAL_OK) Error_Handler();
+    __HAL_LINKDMA(uartHandle, hdmarx, hdma_usart6_rx);
+#endif
 
     hdma_usart6_tx.Instance = DMA2_Stream6;
     hdma_usart6_tx.Init.Channel = DMA_CHANNEL_5;
@@ -557,9 +582,12 @@ void HAL_UART_MspDeInit(UART_HandleTypeDef* uartHandle)
 
     /**USART6 GPIO Configuration
     PC6     ------> USART6_TX
-    PC7     ------> USART6_RX (仅在启用接收时配置)
+    PC7     ------> USART6_RX
     */
     HAL_GPIO_DeInit(GPIOC, CLAW_UART_GPIO_PINS);
+#if !CLAW_USART6_TX_ONLY
+    HAL_DMA_DeInit(uartHandle->hdmarx);
+#endif
     HAL_DMA_DeInit(uartHandle->hdmatx);
     HAL_NVIC_DisableIRQ(USART6_IRQn);
 

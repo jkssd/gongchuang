@@ -18,10 +18,19 @@ const unsigned v7_point_mode=V7_CENTER_ONLY;
    approach line so no transverse adjustment is needed at a station. */
 static const float Xs[]={V7_STORE_X,-480,0,480,V7_SCAN_X};
 static const float Ys[]={V7_PROC_Y,-480,0,480,V7_RAW_Y};
-volatile int v7_zones[2]={V7_OBSTACLE_ZONE_A,V7_OBSTACLE_ZONE_B};
+#if V7_MANUAL_OBSTACLES
+static const int manual_zones[]=V7_MANUAL_ZONES;
+#else
+volatile int v7_zones[2]={-1,-1}; /* existing SWD fixture inputs */
+#endif
+/* The two blue corners are ordinary through cells. Reserve the active
+   bay only for its departure and home leg. Keep both reserved at boot. */
+static uint32_t reserved_bays=(1UL<<0)|(1UL<<4);
 int v7_work(int z)
 {
-    return z==0 || z==2 || z==4 || z==10 || z==14 || z==22;
+    if (z==0 || z==4)
+        return !!(__atomic_load_n(&reserved_bays,__ATOMIC_ACQUIRE)&(1UL<<z));
+    return z==2 || z==10 || z==14 || z==22;
 }
 static uint32_t closed;
 void v7_reset_recovery(void){closed=0;}
@@ -35,12 +44,16 @@ static volatile Point reports[V7_POSTS];
 static volatile unsigned published;
 volatile uint32_t v7_saved_zones;
 static unsigned applied;
+#if !V7_MANUAL_OBSTACLES
 static int fixture[2];
 static uint8_t configured;
+#endif
 int v7_changed(void)
 {
-    return published!=applied ||
-           (configured && (fixture[0]!=v7_zones[0] || fixture[1]!=v7_zones[1]));
+#if !V7_MANUAL_OBSTACLES
+    if (configured && (fixture[0]!=v7_zones[0] || fixture[1]!=v7_zones[1])) return 1;
+#endif
+    return published!=applied;
 }
 static Point reference(int z)
 {
@@ -76,12 +89,27 @@ V7_INPUTS int v7_report_post(int z,float x,float y)
 }
 V7_INPUTS void v7_fixture(void)
 {
-    fixture[0]=v7_zones[0];fixture[1]=v7_zones[1];configured=1;
     const unsigned rev=v7_map.rev;
     if (!rev) v7_reset_recovery();
     v7_blocked=closed|FIXED_MASK;
     applied=published;
     memset(&v7_map,0,sizeof v7_map);
+#if V7_MANUAL_OBSTACLES
+    /* Reapply bay exemptions on departure. The planner uses the same
+       serpentine cell centres as the original two-zone fixtures. */
+    v7_saved_zones=0;
+    for (unsigned i=0;i<sizeof manual_zones/sizeof manual_zones[0];++i) {
+        int z=manual_zones[i];
+        if (z==-1) continue;
+        if (z<0 || z>=25) {v7_map.overflow=1;return;}
+        uint32_t bit=1UL<<z;
+        if (v7_work(z) || ((v7_saved_zones|FIXED_MASK)&bit)) continue;
+        v7_saved_zones|=bit;
+        v7_blocked|=bit;
+        v7_map.p[v7_map.n++]=reference(z);
+    }
+#else
+    fixture[0]=v7_zones[0];fixture[1]=v7_zones[1];configured=1;
     for (unsigned i=0;i<2;i++) {
         int z=fixture[i];
         if (z==-1 || (i && z==fixture[0])) continue;
@@ -90,11 +118,13 @@ V7_INPUTS void v7_fixture(void)
         v7_blocked|=1UL<<z;
         v7_map.p[v7_map.n++]=reference(z);
     }
+#endif
     for (unsigned i=0;i<applied;i++) {
         if (v7_map.n>=V7_POSTS) {v7_map.overflow=1;return;}
         Point p=reports[i];
         int z=v7_zone(p.x,p.y);
         if (z<0) {v7_map.overflow=1;return;}
+        if (v7_work(z)) continue;
         v7_blocked|=1UL<<z;
         v7_map.p[v7_map.n++]=p;
     }
@@ -187,22 +217,22 @@ static int launch_geometry(int h,float x,float y,float X,float Y)
            fabsf((x-X)*dy-(y-Y)*dx)<=7.1f*hypotf(dx,dy) &&
            v7_zone(x,y)==4 && v7_zone(X,Y)==4;
 }
-static int clear_box(float x,float y,float X,float Y,int h,int spin,float error,int exit_zone)
+static int clearance(const Posts *map,uint32_t blocked,float x,float y,float X,float Y,int h,int spin,float error,int exit_zone)
 {
     if (!isfinite(error)) return 0;
     error=fabsf(error);
     /* A small trim near the raw table does not sweep an entire disk.
        Bound both the measured orientation and intermediate projections. */
     if (spin && error<=12.f && x==X && y==Y) spin=0;
-    if (v7_map.n>V7_POSTS || cell(x,y)<0 || cell(X,Y)<0 ||
-        (spin && (x!=X || y!=Y)) || v7_map.overflow) return 0;
+    if (map->n>V7_POSTS || cell(x,y)<0 || cell(X,Y)<0 ||
+        (spin && (x!=X || y!=Y)) || map->overflow) return 0;
     /* Check every crossed zone, also on merged legs and local recovery. */
     const int start=cell(x,y),end=cell(X,Y);
     int i0=start%5,i1=end%5,j0=start/5,j1=end/5;
     if (i0>i1) {int tmp=i0;i0=i1;i1=tmp;}
     if (j0>j1) {int tmp=j0;j0=j1;j1=tmp;}
     for (int j=j0;j<=j1;j++) for (int i=i0;i<=i1;i++)
-        if (zone(i+5*j)!=exit_zone && (v7_blocked & (1UL<<zone(i+5*j)))) return 0;
+        if (zone(i+5*j)!=exit_zone && (blocked & (1UL<<zone(i+5*j)))) return 0;
 #if V7_CENTER_ONLY
     /* Point mode follows the OPS reference, including on pivots. */
     (void)h;
@@ -243,13 +273,17 @@ static int clear_box(float x,float y,float X,float Y,int h,int spin,float error,
             if (sq(gap(x,w[0],w[2]))+sq(gap(y,w[1],w[3]))<=sq(radius)) return 0;
         } else if (l<=w[2] && r>=w[0] && d<=w[3] && u>=w[1]) return 0;
     }
-    for (unsigned i=0;i<v7_map.n;i++) {
-        Point p=v7_map.p[i];
+    for (unsigned i=0;i<map->n;i++) {
+        Point p=map->p[i];
         if (v7_work(v7_zone(p.x,p.y))) continue;
         float dist=spin?sq(p.x-x)+sq(p.y-y):sq(gap(p.x,l,r))+sq(gap(p.y,d,u));
         if (dist<=sq(V7_POST_RADIUS+V7_POST_EXTRA+(spin?radius:0))) return 0;
     }
     return 1;
+}
+static int clear_box(float x,float y,float X,float Y,int h,int spin,float error,int exit_zone)
+{
+    return clearance(&v7_map,v7_blocked,x,y,X,Y,h,spin,error,exit_zone);
 }
 int v7_live_clear(float x,float y,float X,float Y,int h,int spin,float error)
 {
@@ -416,9 +450,10 @@ static int join(Pen *p,float x,float y,int yfirst)
 /* Dijkstra over (cell, body heading). All costs in milliseconds.
    A pivot includes the PD approach and the two adjacent settling windows. */
 extern uint8_t v6_slow_route;
-static struct {uint32_t cost; int parent; uint8_t done;} state[100];
+typedef struct {uint32_t cost; int parent; uint8_t done;} SearchState;
+static SearchState foreground[100];
 static int path[100];
-static void relax(int from,int to,uint32_t penalty)
+static void relax(SearchState *state,int from,int to,uint32_t penalty)
 {
     uint32_t g=state[from].cost+penalty;
     if (g<state[to].cost) {state[to].cost=g;state[to].parent=from;}
@@ -431,11 +466,12 @@ static float lane_x(int col,float centre)
 {
     return col==2?centre:Xs[col];
 }
-static int solve(int start,int end,float centre)
+static int search(const Posts *map,uint32_t blocked,SearchState *state,int *result,
+                  int start,int end,float centre,int slow)
 {
-    const float acc=(v6_slow_route?V7_LOCAL_RAMP:V7_RAMP_RPM_S)*(V7_WHEEL_MM/60.f);
-    const float v=(v6_slow_route?V7_SLOW_RPM:V7_TRANSIT_RPM)*(V7_WHEEL_MM/60.f);
-    const float rate=v6_slow_route?V7_SLOW_RAD_S:V7_TURN_RAD_S;
+    const float acc=(slow?V7_LOCAL_RAMP:V7_RAMP_RPM_S)*(V7_WHEEL_MM/60.f);
+    const float v=(slow?V7_SLOW_RPM:V7_TRANSIT_RPM)*(V7_WHEEL_MM/60.f);
+    const float rate=slow?V7_SLOW_RAD_S:V7_TURN_RAD_S;
     /* Simulated 90/180 degree turns take 1415/1940 ms at 3 rad/s.
        Their common PD deceleration and fine alignment take about 890 ms. */
     const unsigned settle=890U+2U*V7_SETTLE_MS;
@@ -454,10 +490,10 @@ static int solve(int start,int end,float centre)
         int q=k/4,h=k%4,col=q%5,row=q/5;
         Point node={lane_x(col,centre),Ys[row]};
         float x=node.x,y=node.y;
-        if (v7_clear(x,y,x,y,h,1)) {
-            relax(k,4*q+((h+1)&3),quarter);
-            relax(k,4*q+((h+3)&3),quarter);
-            relax(k,4*q+((h+2)&3),half);
+        if (clearance(map,blocked,x,y,x,y,h,1,90.f,-1)) {
+            relax(state,k,4*q+((h+1)&3),quarter);
+            relax(state,k,4*q+((h+3)&3),quarter);
+            relax(state,k,4*q+((h+2)&3),half);
         }
         /* A complete uninterrupted line is one edge. Price the acceleration
            and braking once, even when it traverses several cells. */
@@ -467,18 +503,138 @@ static int solve(int start,int end,float centre)
             for (int i=col+dx[dir],j=row+dy[dir]; i>=0 && i<5 && j>=0 && j<5;
                  i+=dx[dir],j+=dy[dir]) {
                 int next=i+5*j;
-                if (v7_blocked&(1UL<<zone(next))) break;
+                if (blocked&(1UL<<zone(next))) break;
                 float X=lane_x(i,centre),Y=Ys[j];
-                if (!v7_clear(x,y,X,Y,h,0)) break;
+                if (!clearance(map,blocked,x,y,X,Y,h,0,0.f,-1)) break;
                 float mm=fabsf(X-x)+fabsf(Y-y);
                 float seconds=mm<=v*v/acc ? 2.f*sqrtf(mm/acc) : mm/v+v/acc;
-                relax(k,4*next+h,(uint32_t)(1000.f*seconds+.5f));
+                relax(state,k,4*next+h,(uint32_t)(1000.f*seconds+.5f));
             }
         }
     }
     int n=0;
-    for (int k=end;k>=0;k=state[k].parent) path[n++]=k;
+    for (int k=end;k>=0;k=state[k].parent) result[n++]=k;
     return n;
+}
+/* Only future waypoints count. The search history also contains already
+   traversed cells. Expand merged runs, including their intermediate cells. */
+uint32_t v7_remaining_zones(const wp_t *w,float x,float y)
+{
+    uint32_t mask=0;
+    int a=cell(x,y);
+    for (; w<route+v7_len; ++w) {
+        int b=cell(w->x,w->y);
+        if (a<0 || b<0) break;
+        /* Follow the planned lane if tracking has a transverse residual. */
+        if (w->axis==1) a=a%5+5*(b/5);
+        else if (w->axis==2) a=a/5*5+b%5;
+        else a=b; /* spin or diagonal inside the bay */
+        int step=(b>a?1:-1)*(w->axis==2?5:1);
+        for (; a!=b; a+=step) mask|=1UL<<zone(a);
+        mask|=1UL<<zone(b);
+        if (w->dwell) break;
+    }
+    return mask;
+}
+
+/* USB computes a grid path on its own immutable obstacle snapshot. Only
+   MapTask builds waypoints or changes the running route. The cache writer
+   has lower RTOS priority and never waits for, or calls into, MapTask. */
+static uint32_t next_goal,after_leg;
+static struct {
+    uint32_t version,blocked;
+    unsigned phase;
+    float centre;
+    int from,to,n,slow;
+    int steps[100];
+    Posts map;
+} preview;
+static SearchState background[100];
+volatile uint32_t v7_previews,v7_preview_hits,v7_preview_zones;
+void v7_preview_target(unsigned phase)
+{
+    uint32_t bays=!phase ? (1UL<<0)|(1UL<<4) :
+        (phase==2U || phase==V7_HOME_PHASE) ? 1UL<<v7_zone(START_X_MM,START_Y_MM) : 0U;
+    __atomic_store_n(&reserved_bays,bays,__ATOMIC_RELEASE);
+    __atomic_store_n(&next_goal,phase,__ATOMIC_RELEASE);
+}
+void v7_preview_handoff(const wp_t *w)
+{
+    /* USB may prepare a suffix only if a later leg is affected. The
+       current translation has its own immediate stop in the speed loop. */
+    int k=cell(w->x,w->y);
+    unsigned key=0;
+    uint32_t tail=0;
+    if (!w->dwell && k>=0 && w+1<route+v7_len) {
+        tail=v7_remaining_zones(w+1,w->x,w->y)&~(1UL<<zone(k));
+        key=w->phase|((unsigned)(1+4*k+(((int)lroundf(w->th/90.f))&3))<<8);
+    }
+    __atomic_store_n(&after_leg,tail,__ATOMIC_RELEASE);
+    __atomic_store_n(&next_goal,key,__ATOMIC_RELEASE);
+}
+static float preferred_line(unsigned type)
+{
+    return (type==4 || type==5) && fabsf(V7_PROC_X-Xs[2])<=15.f ? V7_PROC_X:Xs[2];
+}
+void v7_preview_compute(float x,float y,float yaw,uint32_t known,const Point fixed[25])
+{
+    unsigned key=__atomic_load_n(&next_goal,__ATOMIC_ACQUIRE);
+    unsigned phase=key&255;
+    if(phase<2 || phase>V7_HOME_PHASE || !isfinite(yaw))return;
+    int k=cell(x,y);
+    if(k<0)return;
+    int h=((int)lroundf(yaw/1.570796327f))&3;
+    int from=(int)(key>>8)-1;
+    known&=~__atomic_load_n(&reserved_bays,__ATOMIC_ACQUIRE);
+    if(from>=0 && !(known&__atomic_load_n(&after_leg,__ATOMIC_ACQUIRE)))return;
+    uint32_t mask=known|FIXED_MASK;
+    if(from<0 || (mask&(1UL<<zone(from/4))))from=4*k+h;
+    if(mask&(1UL<<zone(from/4)))return;
+    int slow=v6_slow_route;
+    if(preview.phase==phase && preview.from==from && preview.slow==slow &&
+       preview.blocked==mask)return;
+    unsigned type=v7_station_type(phase),dest=phase==V7_HOME_PHASE?4:type-2;
+    int to=4*cell(goal[dest].x,goal[dest].y)+goal[dest].h;
+    __atomic_fetch_add(&preview.version,1,__ATOMIC_ACQ_REL);
+    preview.phase=phase;preview.blocked=mask;preview.slow=slow;
+    preview.from=from;preview.to=to;preview.centre=preferred_line(type);
+    preview.map.n=0;
+    while(known){
+        preview.map.p[preview.map.n++]=fixed[__builtin_ctz(known)];
+        known&=known-1;
+    }
+    preview.n=search(&preview.map,mask,background,preview.steps,from,to,preview.centre,slow);
+    v7_preview_zones=mask;
+    ++v7_previews;
+    __atomic_fetch_add(&preview.version,1,__ATOMIC_RELEASE);
+}
+static int solve(int start,int end,float centre)
+{
+    uint32_t ver=__atomic_load_n(&preview.version,__ATOMIC_ACQUIRE);
+    if(ver && !(ver&1u) && preview.blocked==v7_blocked &&
+       preview.slow==v6_slow_route && preview.centre==centre &&
+       preview.from==start && preview.to==end && preview.n &&
+       preview.map.n==v7_map.n){
+        /* Match the coordinates too. A manual fixture is allowed to use
+           the same cell as a measurement but a different position. */
+        unsigned j=0;
+        for(;j<v7_map.n;j++){
+            Point p=v7_map.p[j];
+            unsigned i=0;
+            while(i<preview.map.n && (preview.map.p[i].x!=p.x ||
+                  preview.map.p[i].y!=p.y))++i;
+            if(i==preview.map.n)break;
+        }
+        int n=preview.n;
+        if(j==v7_map.n){
+            memcpy(path,preview.steps,n*sizeof *path);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if(__atomic_load_n(&preview.version,__ATOMIC_RELAXED)==ver){
+                ++v7_preview_hits;return n;
+            }
+        }
+    }
+    return search(&v7_map,v7_blocked,foreground,path,start,end,centre,v6_slow_route);
 }
 /* Move a whole through lane as a unit. A lane tied to an endpoint
    keeps its calibrated approach. Never add a lateral jog at a tile edge.
@@ -551,8 +707,7 @@ static int plan(float x,float y,float heading,unsigned phase,int repair)
     v7_plan_error=2;
     if (v7_blocked&((1UL<<zone(a))|(1UL<<zone(b)))) return 0;
     float tracking=0.f;
-    float centre=Xs[2];
-    if ((type==4 || type==5) && fabsf(V7_PROC_X-Xs[2])<=15.f) centre=V7_PROC_X;
+    float centre=preferred_line(type);
     int n=solve(4*a+p.h,4*b+goal[dest].h,centre);
     if (!n && centre!=Xs[2]) {
         centre=Xs[2];
@@ -565,8 +720,10 @@ static int plan(float x,float y,float heading,unsigned phase,int repair)
     int first_y=first>=0 ? path[first]/4%5==a%5 : p.h&1;
     v7_plan_error=4;
     if (!repair && phase==2 && zone(a)==4 && fabsf(x-START_X_MM)<5 && fabsf(y-START_Y_MM)<5) {
-        float Y=V7_CENTER_ONLY && first_y && first==n-2 ? 960.f : bay_line;
+        /* 出库斜移只到 04 格中心。若前路封锁，余下到转弯线的一段直退。 */
+        float Y=V7_CENTER_ONLY ? 960.f : bay_line;
         if (before || !bay(&p,V7_SCAN_X,Y)) goto bad;
+        if ((!first_y || first!=n-2) && !emit(&p,V7_SCAN_X,bay_line,1)) goto bad;
     } else if (V7_LIVE_DEPARTURE && first>=0 && phase>=3 && before &&
                route[before-1].dwell && route[before-1].phase+1U==phase &&
                cell(route[before-1].x,route[before-1].y)==a) {
@@ -693,6 +850,40 @@ int v7_append(float x,float y,float heading,unsigned phase)
 int v7_repair(float x,float y,float heading,unsigned phase)
 {
     return plan(x,y,heading,phase,1);
+}
+
+/* Only a through elbow at an outer corner can roll. A merged long
+   straight still approaches the last neighbour with no turn command.
+   +R moves forward around the bend, -R backs around it. */
+uint32_t v7_bend_zones;
+float v7_corner_arc(unsigned i,float x,float y,float yaw)
+{
+    if (i<2 || i+1>=v7_len || v7_changed() || v7_escaping) return 0.f;
+    const wp_t *a=&route[i-2], *in=&route[i-1], *w=&route[i], *out=&route[i+1];
+    int z=v7_zone(w->x,w->y);
+    if ((z!=0 && z!=4 && z!=20 && z!=24) || v7_zone(x,y)!=z ||
+        v7_zone(a->x,a->y)==z || v7_zone(out->x,out->y)==z ||
+        !w->spin || w->dwell || in->spin || in->dwell || out->spin ||
+        in->phase!=w->phase || out->phase!=w->phase || out->th!=w->th ||
+        in->x!=w->x || in->y!=w->y ||
+        !((in->axis==1 && out->axis==2) || (in->axis==2 && out->axis==1)) ||
+        fabsf(remainderf(w->th-in->th,360.f))!=90.f ||
+        fabsf(remainderf(yaw-in->th,360.f))>1.5f ||
+        hypotf(w->x-x,w->y-y)>V7_BEND_MM+8.f) return 0.f;
+    static const int unit[]={1,0,-1,0};
+    unsigned h=((unsigned)(in->th/90.f))&3U, k=((unsigned)(w->th/90.f))&3U;
+    float arrival=(w->x-a->x)*unit[h]+(w->y-a->y)*unit[(h+3)&3];
+    float leave=(out->x-w->x)*unit[k]+(out->y-w->y)*unit[(k+3)&3];
+    /* Reversing the drive direction at the vertex requires a full stop. */
+    if (arrival*leave<=0.f || fabsf(arrival)<120.f || fabsf(leave)<120.f) return 0.f;
+    /* Adjacent exit only, even if out spans several cells. The entry
+       is already behind us at the tangent. MapTask owns this mask. */
+    int exit=v7_zone(w->x+(out->axis==1?copysignf(480.f,out->x-w->x):0.f),
+                     w->y+(out->axis==2?copysignf(480.f,out->y-w->y):0.f));
+    if (exit<0) return 0.f;
+    v7_bend_zones=(1UL<<z)|(1UL<<exit);
+    if (v7_bend_zones&v7_blocked) return 0.f;
+    return copysignf(V7_BEND_MM,arrival);
 }
 
 /* Local guard for station work. Commands use forward/left mm/s and rad/s. */
